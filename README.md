@@ -1,12 +1,12 @@
 # Node.js Debug Agent
 
 [![@ggaiteam/node-debug-agent](https://img.shields.io/npm/v/@ggaiteam/node-debug-agent.svg)](https://www.npmjs.com/package/@ggaiteam/node-debug-agent)
-![Tools](https://img.shields.io/badge/tools-101-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-39-green)
+![Tools](https://img.shields.io/badge/tools-104-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-40-green)
 ![Node](https://img.shields.io/badge/Node.js-18%2B-339933)
 ![npm](https://img.shields.io/badge/npm-latest-CB3837)
 
-An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, and more — **101 diagnostic tools across 39 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, and more — **104 diagnostic tools across 40 inspectors**.
 
 ## Version Support
 
@@ -66,10 +66,10 @@ http://localhost:3000/agent
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **101 diagnostic tools** across **39 inspectors** (98 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **104 diagnostic tools** across **40 inspectors** (101 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (101)
+## Inspectors & Tools (104)
 
 ### Runtime Inspector
 | Tool | Description |
@@ -90,7 +90,7 @@ http://localhost:3000/agent
 | Tool | Description |
 |------|-------------|
 | `get_active_handles` | List active libuv handles (timers, sockets, servers) |
-| `get_active_requests` | List active libuv requests |
+| `get_libuv_active_requests` | List active libuv requests (pending I/O operations). Renamed from `get_active_requests`, which now means HTTP requests in flight (HTTP Tracker Inspector) |
 | `get_handle_summary` | Count handles by type |
 
 ### Process Inspector
@@ -126,6 +126,25 @@ http://localhost:3000/agent
 | `get_slow_requests` | Slowest requests by duration |
 | `get_error_requests` | Error requests (4xx/5xx) |
 | `get_request_stats` | P50/P95/P99 latency, error rate |
+| `get_active_requests` | HTTP requests in flight right now, oldest first, with age; only requests wrapped with `beginRequest` are tracked. Long-lived entries point at stuck handlers or slow downstream calls |
+
+The tools above only see a request once it finishes. To see what is still in
+flight (and for how long), wrap your handlers with the begin API; the returned
+callback records the request with its real duration and removes it from the
+in-flight list, even if it is called more than once:
+
+```javascript
+const { beginRequest, recordRequest } = require('@ggaiteam/node-debug-agent');
+
+app.use((req, res, next) => {
+  const end = beginRequest(req.method, req.path, req.ip);
+  res.on('finish', () => end(res.statusCode));
+  next();
+});
+
+// Without in-flight tracking, report a finished request directly:
+// recordRequest('GET', '/orders', 200, 12.5, req.ip);
+```
 
 ### System Inspector
 | Tool | Description |
@@ -232,6 +251,23 @@ http://localhost:3000/agent
 | `get_migration_status` | Current schema version, applied count, last migration applied |
 | `get_pending_migrations` | Migrations not yet applied (version, description, dependencies) |
 | `get_migration_history` | Applied migration history (version, applied_at, duration_ms) |
+
+### Resource Limits Inspector
+Answers "is this process starved?" - the first thing to check for latency in Kubernetes.
+
+| Tool | Description |
+|------|-------------|
+| `get_resource_limits` | CPU/memory/pids limits of this process's cgroup (container quota), CPU throttling, OOM kills, pressure stall info and the open-files rlimit, with headroom warnings |
+| `get_tcp_connection_states` | TCP sockets of the host by state (ESTABLISHED, CLOSE_WAIT, TIME_WAIT, ...) and the busiest remote endpoints; CLOSE_WAIT growth signals a connection leak |
+
+Both tools are read-only and never guess: outside a Linux cgroup (v1 or v2),
+`get_resource_limits` returns `available: false` with a `reason` and null
+fields. Node has no rlimit API, so `rlimits.open_files_soft` /
+`open_files_hard` are `null` (`get_fd_info` reports the soft/hard limits).
+TCP states come from `/proc/net/tcp` and `/proc/net/tcp6` on Linux and from a
+fixed `netstat -an -p tcp` (2 s timeout) on macOS/Windows; when that returns no
+sockets the tool reports `available: false` with a reason instead of "0
+connections".
 
 ### Configuration Inspector
 | Tool | Description |

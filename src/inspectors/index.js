@@ -40,3 +40,4 @@ require('./leak-detector');
 require('./build-info');
 require('./snapshot');
 require('./service-registry');
+require('./resources');

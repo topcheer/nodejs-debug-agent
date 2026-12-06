@@ -24,8 +24,10 @@ debugTool('get_active_handles', 'List active libuv handles (timers, sockets, ser
   }
 );
 
-// get_active_requests — list active libuv requests (pending operations)
-debugTool('get_active_requests', 'List active libuv requests (pending I/O operations) via process._getActiveRequests()', {})(
+// get_libuv_active_requests — list active libuv requests (pending operations).
+// Renamed from get_active_requests: that name is the HTTP in-flight tool in
+// http-tracker.js, which is registered first and would otherwise be replaced
+debugTool('get_libuv_active_requests', 'List active libuv requests (pending I/O operations) via process._getActiveRequests()', {})(
   async function getActiveRequests() {
     const requests = process._getActiveRequests();
     const details = requests.map(r => ({

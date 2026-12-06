@@ -229,6 +229,21 @@ export function getEngine(config?: AgentConfigOptions): DebugEngine;
 
 // ==================== Inspector Registration APIs ====================
 
+// HTTP Tracker
+/**
+ * Record a completed HTTP request in the ring buffer read by get_recent_requests,
+ * get_slow_requests, get_error_requests and get_request_stats.
+ */
+export function recordRequest(method: string, path: string, status: number, durationMs: number, client?: string): void;
+/**
+ * Register an in-flight HTTP request and get the callback to invoke when it
+ * completes, e.g. `const end = beginRequest(req.method, req.path, req.ip);
+ * res.on('finish', () => end(res.statusCode))`. The callback removes the
+ * in-flight entry (seen by get_active_requests) and records the request with
+ * its real duration; calling it more than once is a no-op.
+ */
+export function beginRequest(method: string, path: string, client?: string): (status: number) => void;
+
 // Error Tracking
 export function captureError(error: Error | string, context?: { path?: string; method?: string }): void;
 

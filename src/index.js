@@ -9,6 +9,7 @@ const { ChatSession } = require('./chat-session');
 const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor, CompressionResult } = require('./context-compressor');
 const { createExpressRouter, createFastifyPlugin, createHttpHandler, createKoaMiddleware } = require('./middleware');
+const { recordRequest, beginRequest } = require('./inspectors/http-tracker');
 
 // Load built-in inspectors
 require('./inspectors');
@@ -33,4 +34,8 @@ module.exports = {
   createFastifyPlugin,
   createHttpHandler,
   createKoaMiddleware,
+  // HTTP tracker: record finished requests, and track requests still in flight
+  // (read back through get_recent_requests / get_active_requests).
+  recordRequest,
+  beginRequest,
 };
