@@ -19,10 +19,23 @@
  */
 
 const { LLMClient, StreamHandler } = require('./llm-client');
-const { registry } = require('./tool-registry');
+const { registry, setAllowMutatingTools } = require('./tool-registry');
 const { ChatSession } = require('./chat-session');
 const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor } = require('./context-compressor');
+
+// The unauthenticated warning is emitted once per process, never per engine.
+// The built-in logging inspector wraps console.error on load, so this must
+// resolve console.error at call time (not capture it at module load).
+let warnedUnauthenticated = false;
+
+function warnIfUnauthenticated(config) {
+  if (config.apiKey) return;
+  if (warnedUnauthenticated) return;
+  warnedUnauthenticated = true;
+  console.error('[debug-agent] WARNING: DEBUG_AGENT_API_KEY is not set - the agent UI and API are unauthenticated; ' +
+    'anyone who can reach this port can drive the LLM and diagnostic tools (safe on localhost only).');
+}
 
 class DebugEngine {
   constructor(config) {
@@ -30,6 +43,11 @@ class DebugEngine {
     this.llm = new LLMClient(config.llm);
     this.tools = registry;
     this.sessions = new Map();
+
+    // Mutating tools are off unless the config opts in. Applied before the
+    // system prompt is built so disabled tools never appear in it either.
+    setAllowMutatingTools(!!config.allowMutatingTools);
+    warnIfUnauthenticated(config);
 
     /** Builds system prompt dynamically from registered tools. */
     this.promptBuilder = new SystemPromptBuilder(registry);
@@ -74,10 +92,46 @@ class DebugEngine {
   }
 
   _getOrCreateSession(sessionId) {
-    if (!this.sessions.has(sessionId)) {
-      this.sessions.set(sessionId, new ChatSession(sessionId));
+    if (!sessionId) sessionId = 'default';
+    if (this.sessions.has(sessionId)) {
+      let session = this.sessions.get(sessionId);
+      if (this._sessionExpired(session)) {
+        // Idle beyond the TTL: drop the stale history and start over.
+        session = this._newSession(sessionId);
+        this.sessions.set(sessionId, session);
+      }
+      return session;
     }
-    return this.sessions.get(sessionId);
+    const session = this._newSession(sessionId);
+    this.sessions.set(sessionId, session);
+    this._evictOverflowSessions();
+    return session;
+  }
+
+  _newSession(sessionId) {
+    return new ChatSession(sessionId, { maxHistory: this.config.maxHistoryMessages });
+  }
+
+  _sessionExpired(session) {
+    const ttl = this.config.sessionTtlSeconds;
+    return ttl > 0 && Date.now() - session.lastActiveAt > ttl * 1000;
+  }
+
+  // Keep the session table within maxSessions by dropping the least-recently-
+  // active session. 0 disables the cap.
+  _evictOverflowSessions() {
+    const max = this.config.maxSessions;
+    if (max <= 0) return;
+    if (this.sessions.size <= max) return;
+    let oldestId = null;
+    let oldest = Infinity;
+    for (const [id, session] of this.sessions) {
+      if (session.lastActiveAt < oldest) {
+        oldestId = id;
+        oldest = session.lastActiveAt;
+      }
+    }
+    if (oldestId !== null) this.sessions.delete(oldestId);
   }
 
   // ==================== Core Tool-Calling Loop ====================

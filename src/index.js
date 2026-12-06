@@ -1,7 +1,8 @@
 'use strict';
 
 const { AgentConfig } = require('./config');
-const { registry, debugTool, ToolParam } = require('./tool-registry');
+const { registry, debugTool, debugMutatingTool, ToolParam,
+  setAllowMutatingTools, mutatingToolsAllowed, isSafeHttpMethod } = require('./tool-registry');
 const { LLMClient, StreamHandler } = require('./llm-client');
 const { DebugEngine } = require('./engine');
 const { ChatSession } = require('./chat-session');
@@ -15,8 +16,12 @@ require('./inspectors');
 module.exports = {
   AgentConfig,
   debugTool,
+  debugMutatingTool,
   ToolParam,
   registry,
+  setAllowMutatingTools,
+  mutatingToolsAllowed,
+  isSafeHttpMethod,
   LLMClient,
   StreamHandler,
   DebugEngine,

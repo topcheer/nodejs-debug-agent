@@ -1,6 +1,6 @@
 'use strict';
 
-const { debugTool } = require('../tool-registry');
+const { debugTool, debugMutatingTool } = require('../tool-registry');
 
 // --- Registered caches ---
 const caches = new Map();
@@ -158,8 +158,8 @@ debugTool('get_cache_keys', 'List keys from a registered cache with optional pre
   }
 );
 
-// clear_cache — clear entries from a registered cache
-debugTool('clear_cache', 'Clear all entries from a registered cache', {
+// clear_cache — clear entries from a registered cache (mutating: drops cached data)
+debugMutatingTool('clear_cache', 'Clear all entries from a registered cache', {
   cache_name: { type: 'string', description: 'Name of the registered cache to clear', required: true },
 })(
   async function clearCache({ cache_name }) {

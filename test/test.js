@@ -68,7 +68,7 @@ async function main() {
     const cfg = new AgentConfig();
     assert.strictEqual(cfg.enabled, true);
     assert.strictEqual(cfg.basePath, '/agent');
-    assert.strictEqual(cfg.llm.model, 'gpt-4o');
+    assert.strictEqual(cfg.llm.model, 'glm-5.2');
     assert.strictEqual(cfg.llm.maxToolRounds, 25);
     assert.strictEqual(cfg.llm.contextWindowTokens, 100000);
     assert.strictEqual(cfg.llm.maxRetries, 3);
@@ -138,7 +138,7 @@ async function main() {
       'get_installed_packages', 'get_environment_variables',
       'get_recent_requests', 'get_slow_requests', 'get_error_requests',
       'get_request_stats', 'get_cpu_info', 'get_disk_usage',
-      'get_uptime', 'get_module_list',
+      'get_uptime', 'get_loaded_modules',
     ];
     for (const name of expected) {
       assert.ok(names.includes(name), `Missing tool: ${name}`);

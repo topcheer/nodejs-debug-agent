@@ -19,12 +19,36 @@ export interface LLMConfig {
 export interface AgentConfigOptions {
   enabled?: boolean;
   basePath?: string;
+  /** Required on the UI and all /api/* when non-empty (never serialized). */
+  apiKey?: string;
+  /** Access-Control-Allow-Origin; "*" with apiKey means same-origin only. */
+  corsOrigin?: string;
+  /** In-memory session cap (LRU eviction); 0 = unlimited. */
+  maxSessions?: number;
+  /** Drop a session's history after this many idle seconds; 0 = never. */
+  sessionTtlSeconds?: number;
+  /** Stored messages per session (oldest whole rounds dropped); 0 = unlimited. */
+  maxHistoryMessages?: number;
+  /** Request body limit for POST endpoints (413 beyond); 0 = unlimited. */
+  maxBodyBytes?: number;
+  /** POST /api/chat requests per client IP per minute (429 beyond); 0 = unlimited. */
+  rateLimitPerMinute?: number;
+  /** Enable tools that change state (trigger_gc, set_log_level, clear_cache, non-safe endpoint tests). Default false. */
+  allowMutatingTools?: boolean;
   llm?: Partial<LLMConfig>;
 }
 
 export class AgentConfig {
   enabled: boolean;
   basePath: string;
+  readonly apiKey: string;
+  corsOrigin: string;
+  maxSessions: number;
+  sessionTtlSeconds: number;
+  maxHistoryMessages: number;
+  maxBodyBytes: number;
+  rateLimitPerMinute: number;
+  allowMutatingTools: boolean;
   llm: LLMConfig;
   constructor(opts?: AgentConfigOptions);
   static fromEnv(): AgentConfig;
@@ -60,10 +84,15 @@ export interface ToolResult {
 }
 
 export class ToolRegistry {
+  /** Enable/disable mutating tools on this registry (default off). */
+  setAllowMutatingTools(allowed: boolean): void;
+  mutatingToolsAllowed(): boolean;
   register(tool: ToolDefinition): void;
-  get(name: string): ToolDefinition | undefined;
+  /** Schemas for the tools the LLM may call; mutating tools are omitted while disabled. */
   allSchemas(): ToolSchema[];
+  /** Refused with a `disabled` error when the tool is mutating and disabled. */
   execute(name: string, args: Record<string, unknown>): Promise<ToolResult>;
+  /** Every registered tool name, including disabled mutating tools. */
   names(): string[];
 }
 
@@ -71,6 +100,8 @@ export class ToolDefinition {
   name: string;
   description: string;
   params: Record<string, ToolParamMeta>;
+  /** True for tools that change state; hidden and refused unless mutating tools are enabled. */
+  readonly mutating: boolean;
   schema(): ToolSchema;
   execute(args?: Record<string, unknown>): Promise<ToolResult>;
 }
@@ -82,6 +113,23 @@ export function debugTool(
   description: string,
   params?: Record<string, ToolParamMeta>
 ): (target: any, key?: string, descriptor?: PropertyDescriptor) => any;
+
+/** Like debugTool, but the tool changes state and stays disabled until opted in. */
+export function debugMutatingTool(
+  name: string,
+  description: string,
+  params?: Record<string, ToolParamMeta>
+): (target: any, key?: string, descriptor?: PropertyDescriptor) => any;
+
+/** Toggle mutating tools on the global registry (default off; mirrors AgentConfig.allowMutatingTools). */
+export function setAllowMutatingTools(allowed: boolean): void;
+/** Whether mutating tools are currently enabled on the global registry. */
+export function mutatingToolsAllowed(): boolean;
+/** Whether an HTTP method is read-only: GET, HEAD, OPTIONS (empty = GET). */
+export function isSafeHttpMethod(method: string): boolean;
+/** The refusal message; the error for tool `x` is `x is ${ERR_MUTATING_DISABLED}`. */
+export const ERR_MUTATING_DISABLED: string;
+export function mutatingDisabledError(subject: string): string;
 
 // ==================== LLM Client ====================
 
@@ -216,3 +264,4 @@ export function registerLock(name: string, lock: any): void;
 // Endpoint Testing
 export function getBaseUrl(): string;
 export function setBaseUrl(url: string): void;
+export function resolveEndpointTarget(path: string): { url?: string; error?: string };

@@ -257,6 +257,15 @@ function render(basePath) {
 const sessionId = 'session-' + Math.random().toString(36).substring(2, 11);
 const BASE_PATH = '${basePath}';
 
+// When the agent is protected by an API key, open the UI as /agent?api_key=...
+// and every request below carries it as a Bearer header.
+const AGENT_KEY = new URLSearchParams(location.search).get('api_key') || '';
+function agentHeaders() {
+  const h = {'Content-Type': 'application/json'};
+  if (AGENT_KEY) h['Authorization'] = 'Bearer ' + AGENT_KEY;
+  return h;
+}
+
 const chatMessages = document.getElementById('chat-messages');
 const chatContainer = document.getElementById('chat-container');
 const input = document.getElementById('input');
@@ -280,7 +289,7 @@ clearLink.addEventListener('click', (e) => {
   e.preventDefault();
   if (confirm('Clear conversation history?')) {
     fetch(BASE_PATH + '/api/clear', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
+      method: 'POST', headers: agentHeaders(),
       body: JSON.stringify({sessionId: sessionId})
     }).then(() => {
       chatMessages.innerHTML = '';
@@ -503,7 +512,7 @@ async function sendMessage() {
   try {
     const response = await fetch(BASE_PATH + '/api/chat', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: agentHeaders(),
       body: JSON.stringify({message: text, sessionId: sessionId})
     });
     if (!response.ok) throw new Error('HTTP ' + response.status);

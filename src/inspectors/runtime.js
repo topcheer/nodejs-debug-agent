@@ -2,7 +2,7 @@
 
 const v8 = require('v8');
 const os = require('os');
-const { debugTool } = require('../tool-registry');
+const { debugTool, debugMutatingTool } = require('../tool-registry');
 
 // get_heap_stats
 debugTool('get_heap_stats', 'Get V8 heap statistics: total, used, free space', {})(
@@ -19,8 +19,8 @@ debugTool('get_heap_stats', 'Get V8 heap statistics: total, used, free space', {
   }
 );
 
-// trigger_gc
-debugTool('trigger_gc', 'Trigger garbage collection and show before/after comparison', {})(
+// trigger_gc (mutating: forces a GC in the host process)
+debugMutatingTool('trigger_gc', 'Trigger garbage collection and show before/after comparison', {})(
   async function triggerGc() {
     const before = v8.getHeapStatistics().used_heap_size;
     if (global.gc) {

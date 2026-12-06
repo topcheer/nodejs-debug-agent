@@ -1,7 +1,12 @@
 'use strict';
 
 /**
- * Global tool registry. Tools are registered via `debugTool()` decorator.
+ * Global tool registry. Tools are registered via `debugTool()` decorator,
+ * or `debugMutatingTool()` for tools that change runtime state.
+ *
+ * Mutating tools (GC, log level, cache clears, non-safe HTTP to the host app)
+ * are hidden from the LLM and refused by execute() while they are disabled,
+ * which is the default until DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true.
  */
 
 class ToolParam {
@@ -12,11 +17,15 @@ class ToolParam {
 }
 
 class ToolDefinition {
-  constructor(name, description, func, params = {}) {
+  constructor(name, description, func, params = {}, mutating = false) {
     this.name = name;
     this.description = description;
     this.func = func;
     this.params = params; // { paramName: { type, description, required } }
+    // Mutating marks tools that change runtime state, affect business data, or
+    // issue non-safe HTTP requests to the host app. They are hidden from the
+    // LLM and refused by execute() unless DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true.
+    this.mutating = !!mutating;
   }
 
   schema() {
@@ -74,6 +83,7 @@ class ToolDefinition {
 class ToolRegistry {
   constructor() {
     this.tools = new Map();
+    this.allowMutating = false;
   }
 
   register(tool) {
@@ -84,13 +94,34 @@ class ToolRegistry {
     return this.tools.get(name);
   }
 
+  /** Toggle mutating tools for this registry (default off). */
+  setAllowMutatingTools(allowed) {
+    this.allowMutating = !!allowed;
+  }
+
+  /** Report whether mutating tools are currently enabled. */
+  mutatingToolsAllowed() {
+    return this.allowMutating;
+  }
+
+  // Schemas for all tools the LLM may call: mutating tools are omitted while
+  // they are disabled. names() still lists every registered tool.
   allSchemas() {
-    return Array.from(this.tools.values()).map(t => t.schema());
+    const allowed = this.allowMutating;
+    const schemas = [];
+    for (const t of this.tools.values()) {
+      if (t.mutating && !allowed) continue;
+      schemas.push(t.schema());
+    }
+    return schemas;
   }
 
   async execute(name, args) {
     const tool = this.tools.get(name);
     if (!tool) return { error: `Unknown tool: ${name}` };
+    if (tool.mutating && !this.allowMutating) {
+      return { error: mutatingDisabledError(name) };
+    }
     try {
       return await tool.execute(args);
     } catch (e) {
@@ -112,12 +143,60 @@ const registry = new ToolRegistry();
  * @param {object} params - Parameter metadata { paramName: { type, description, required } }
  */
 function debugTool(name, description, params = {}) {
+  return registerToolFactory(name, description, params, false);
+}
+
+/**
+ * Decorator to register a tool with side effects (GC, log level, cache
+ * clears, non-safe HTTP to the host app). Same shape as `debugTool`, but the
+ * tool is hidden from the LLM and refused until mutating tools are enabled.
+ */
+function debugMutatingTool(name, description, params = {}) {
+  return registerToolFactory(name, description, params, true);
+}
+
+function registerToolFactory(name, description, params, mutating) {
   return function (target, key, descriptor) {
     const func = descriptor ? descriptor.value : target;
-    const tool = new ToolDefinition(name, description, func, params);
+    const tool = new ToolDefinition(name, description, func, params, mutating);
     registry.register(tool);
     return descriptor || func;
   };
 }
 
-module.exports = { ToolParam, ToolDefinition, ToolRegistry, registry, debugTool };
+// ERR_MUTATING_DISABLED is the message returned when a mutating tool is refused.
+const ERR_MUTATING_DISABLED = 'disabled: this tool changes state and mutating tools are off (set DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true)';
+
+/** Build the refusal message for `subject` (a tool name, or "METHOD /path"). */
+function mutatingDisabledError(subject) {
+  return `${subject} is ${ERR_MUTATING_DISABLED}`;
+}
+
+/** Toggle mutating tools for the global registry. */
+function setAllowMutatingTools(allowed) {
+  registry.setAllowMutatingTools(allowed);
+}
+
+/** Report whether mutating tools are enabled on the global registry. */
+function mutatingToolsAllowed() {
+  return registry.mutatingToolsAllowed();
+}
+
+/** Report whether an HTTP method is read-only (GET/HEAD/OPTIONS; empty = GET). */
+function isSafeHttpMethod(method) {
+  return ['', 'GET', 'HEAD', 'OPTIONS'].includes(String(method || '').toUpperCase());
+}
+
+module.exports = {
+  ToolParam,
+  ToolDefinition,
+  ToolRegistry,
+  registry,
+  debugTool,
+  debugMutatingTool,
+  setAllowMutatingTools,
+  mutatingToolsAllowed,
+  isSafeHttpMethod,
+  mutatingDisabledError,
+  ERR_MUTATING_DISABLED,
+ };

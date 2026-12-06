@@ -3,7 +3,7 @@
 /**
  * Framework integration middleware.
  *
- * Provides Express router, Fastify plugin, and raw HTTP handler
+ * Provides Express router, Fastify plugin, raw HTTP handler and Koa middleware
  * that serve the chat UI and SSE streaming endpoints.
  *
  * SSE events (matching Spring agent):
@@ -15,8 +15,19 @@
  *   POST /agent/api/clear — Clear conversation
  *   GET  /agent/api/health — Health check
  *   GET  /agent/api/tools — List available tools
+ *
+ * Hardening, all controlled through AgentConfig (see config.js) and enforced
+ * identically by every adapter through the shared RequestGuard below:
+ *   - enabled=false → routes are not mounted (every endpoint 404s).
+ *   - apiKey set    → UI and /api/* require the key (Bearer / X-API-Key /
+ *     ?api_key=); otherwise 401. With a key set, CORS is same-origin only
+ *     unless corsOrigin is configured explicitly.
+ *   - maxBodyBytes  → oversized POST bodies answer 413; malformed JSON 400.
+ *   - rateLimitPerMinute → POST /api/chat is limited per client IP (429).
  */
 
+const crypto = require('crypto');
+const net = require('net');
 const { AgentConfig } = require('./config');
 const { DebugEngine } = require('./engine');
 const { render } = require('./web/chat-page');
@@ -32,13 +43,233 @@ function getEngine(config) {
   return _engine;
 }
 
+// ==================== Shared request guard ====================
+
+const ERROR_TOO_LARGE = { error: 'request body too large' };
+const ERROR_INVALID_JSON = { error: 'invalid JSON body' };
+const ERROR_RATE_LIMITED = { error: 'rate limit exceeded, retry later' };
+const ERROR_UNAUTHORIZED = { error: 'unauthorized' };
+const ERROR_METHOD_NOT_ALLOWED = { error: 'method not allowed' };
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
+
+/** Constant-time string comparison on equal-length buffers. */
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ab.length !== bb.length || ab.length === 0) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+/**
+ * Normalize any framework request into a plain view the guard can inspect:
+ *   { method, url, headers (lower-case keys), remoteAddress }
+ */
+function requestView(method, url, headers, remoteAddress) {
+  const lower = {};
+  for (const k of Object.keys(headers || {})) lower[k.toLowerCase()] = headers[k];
+  return { method, url: String(url || '/'), headers: lower, remoteAddress };
+}
+
+function viewFromIncoming(req) {
+  return requestView(req.method, req.url, req.headers, req.socket && req.socket.remoteAddress);
+}
+
+/** True when the request path is the base path itself or anything below it. */
+function isUnderBase(view, basePath) {
+  const path = view.url.split('?')[0];
+  if (path === basePath) return true;
+  const prefix = basePath.endsWith('/') ? basePath : basePath + '/';
+  return path.startsWith(prefix);
+}
+
+/**
+ * clientIP prefers the first X-Forwarded-For hop (set by your proxy) and falls
+ * back to the remote address. Spoofable when not behind a trusted proxy.
+ */
+function clientIP(view) {
+  const xff = view.headers['x-forwarded-for'];
+  if (xff) {
+    const value = Array.isArray(xff) ? xff[0] : String(xff);
+    const i = value.indexOf(',');
+    return (i >= 0 ? value.slice(0, i) : value).trim();
+  }
+  const addr = String(view.remoteAddress || '');
+  if (!addr || net.isIP(addr)) return addr;
+  const v6 = addr.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (v6) return v6[1];
+  const i = addr.lastIndexOf(':');
+  if (i > 0 && net.isIP(addr.slice(0, i))) return addr.slice(0, i);
+  return addr;
+}
+
+/**
+ * Fixed-window per-IP rate limiter (requests per minute).
+ */
+class RateLimiter {
+  constructor(perMinute) {
+    this.limit = perMinute || 0;
+    this.hits = new Map();
+  }
+
+  allow(ip) {
+    if (this.limit <= 0) return true;
+    const now = Date.now();
+    // Bound memory: reset the table if an attacker sprays source addresses.
+    if (this.hits.size > 10000) this.hits.clear();
+    const w = this.hits.get(ip);
+    if (!w || now - w.start >= 60000) {
+      this.hits.set(ip, { start: now, count: 1 });
+      return true;
+    }
+    w.count++;
+    return w.count <= this.limit;
+  }
+}
+
+/**
+ * RequestGuard bundles the hardening checks shared by every framework adapter.
+ * Adapters normalize their request with requestView()/viewFromIncoming() and
+ * then call, in order: corsHeaders → preflight → authorized → rate limit →
+ * body size / parse.
+ */
+class RequestGuard {
+  constructor(cfg) {
+    this.cfg = cfg;
+    this.limiter = new RateLimiter(cfg.rateLimitPerMinute);
+  }
+
+  /**
+   * CORS headers for the configured policy. With auth enabled and the default
+   * wildcard origin, no CORS headers are emitted (same-origin only), because a
+   * wildcard origin must never be combined with a bearer-protected endpoint.
+   * Returns a plain object (possibly empty) of header name → value.
+   */
+  corsHeaders() {
+    let origin = this.cfg.corsOrigin;
+    if (!origin) origin = '*';
+    if (this.cfg.apiKey && origin === '*') return {};
+    const headers = {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key',
+    };
+    if (origin !== '*') headers['Vary'] = 'Origin';
+    return headers;
+  }
+
+  isPreflight(view) {
+    return view.method === 'OPTIONS';
+  }
+
+  /**
+   * Reports whether the request carries the configured API key. An empty
+   * configured key disables auth entirely.
+   */
+  authorized(view) {
+    const apiKey = this.cfg.apiKey;
+    if (!apiKey) return true;
+    let presented = view.headers['x-api-key'] || '';
+    if (!presented) {
+      const auth = view.headers['authorization'] || '';
+      if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+        presented = auth.slice('Bearer '.length).trim();
+      }
+    }
+    if (!presented) {
+      const query = view.url.split('?')[1];
+      if (query) presented = new URLSearchParams(query).get('api_key') || '';
+    }
+    if (!presented) return false;
+    return safeEqual(presented, apiKey);
+  }
+
+  allowChat(view) {
+    return this.limiter.allow(clientIP(view));
+  }
+
+  /** Rejected when the declared Content-Length already exceeds the cap. */
+  exceedsDeclaredLength(view) {
+    const max = this.cfg.maxBodyBytes;
+    if (max <= 0) return false;
+    const raw = view.headers['content-length'];
+    if (raw === undefined) return false;
+    const len = Number(Array.isArray(raw) ? raw[0] : raw);
+    return Number.isFinite(len) && len > max;
+  }
+
+  /** A pre-parsed body is usable only if the host produced an object. */
+  isValidParsedBody(body) {
+    return body !== undefined && body !== null && typeof body === 'object';
+  }
+
+  /**
+   * Read a raw request body with a real byte limit. Resolves to
+   * { ok: true, body: string } or { ok: false, tooLarge: true }.
+   * Never destroys the socket (the caller still has to answer 413).
+   */
+  readBody(req) {
+    const max = this.cfg.maxBodyBytes;
+    return new Promise((resolve) => {
+      const chunks = [];
+      let total = 0;
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        req.removeListener('data', onData);
+        req.removeListener('end', onEnd);
+        req.removeListener('error', onError);
+        req.removeListener('aborted', onError);
+        resolve(result);
+      };
+      const onData = (chunk) => {
+        total += chunk.length;
+        if (max > 0 && total > max) {
+          req.pause();
+          finish({ ok: false, tooLarge: true });
+          return;
+        }
+        chunks.push(chunk);
+      };
+      const onEnd = () => finish({ ok: true, body: Buffer.concat(chunks).toString('utf8') });
+      const onError = () => finish({ ok: false, tooLarge: false, aborted: true });
+      req.on('data', onData);
+      req.on('end', onEnd);
+      req.on('error', onError);
+      req.on('aborted', onError);
+    });
+  }
+
+  /** Parse a JSON body string → { ok: true, value } | { ok: false, status, body }. */
+  parseJson(text) {
+    try {
+      const value = JSON.parse(text);
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        return { ok: false, status: 400, body: ERROR_INVALID_JSON };
+      }
+      return { ok: true, value };
+    } catch (e) {
+      return { ok: false, status: 400, body: ERROR_INVALID_JSON };
+    }
+  }
+}
+
+/** Write a JSON error with the given status to a raw http.ServerResponse. */
+function sendJsonRaw(res, status, payload, extraHeaders) {
+  const body = JSON.stringify(payload);
+  const headers = { ...JSON_HEADERS, ...(extraHeaders || {}) };
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
 /**
  * Create the SSE callback object that bridges engine → SSE response.
  */
 function createSseCallback(res, writeFn) {
   const write = writeFn || ((event, data) => {
     res.write(`event: ${event}\n`);
-    res.write(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`);
+    res.write(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n`);
   });
 
   return {
@@ -64,15 +295,17 @@ function createSseCallback(res, writeFn) {
   };
 }
 
-/**
- * Apply CORS headers to a response object.
- * Allows the debug UI to be accessed cross-origin.
- */
-function applyCorsHeaders(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+async function runChat(engine, res, message, sid) {
+  const callback = createSseCallback(res);
+  try {
+    await engine.chat(message, sid, callback);
+  } catch (e) {
+    callback.onError('Internal error: ' + e.message);
+  }
+  res.end();
 }
+
+// ==================== Express ====================
 
 /**
  * Create an Express router with all debug agent endpoints.
@@ -81,18 +314,46 @@ function createExpressRouter(config) {
   const express = require('express');
   const router = express.Router();
   const cfg = new AgentConfig(config || {});
+  if (!cfg.enabled) return router; // routes not mounted → host answers 404
+
   const basePath = cfg.basePath;
   const engine = getEngine(cfg);
+  const guard = new RequestGuard(cfg);
 
-  // CORS preflight
+  // CORS + preflight (no auth) + auth guard for every agent route.
   router.use(basePath, (req, res, next) => {
-    applyCorsHeaders(res);
-    if (req.method === 'OPTIONS') {
+    const view = requestView(req.method, req.originalUrl || req.url, req.headers, req.socket.remoteAddress);
+    const cors = guard.corsHeaders();
+    for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
+    if (guard.isPreflight(view)) {
       res.status(204).end();
+      return;
+    }
+    if (!guard.authorized(view)) {
+      res.status(401).json(ERROR_UNAUTHORIZED);
       return;
     }
     next();
   });
+
+  const preParsedBody = (view, req, res) => {
+    // Express/Fastify/Koa pre-parse JSON via the host; enforce the declared
+    // Content-Length and require the host to have produced an object.
+    if (guard.exceedsDeclaredLength(view)) {
+      res.status(413).json(ERROR_TOO_LARGE);
+      return null;
+    }
+    if (!guard.isValidParsedBody(req.body)) {
+      res.status(400).json(ERROR_INVALID_JSON);
+      return null;
+    }
+    return req.body;
+  };
+
+  const methodGuard = (allowed) => (req, res, next) => {
+    if (req.method === allowed) return next();
+    res.status(405).json(ERROR_METHOD_NOT_ALLOWED);
+  };
 
   // Chat UI
   router.get(basePath, (req, res) => {
@@ -106,26 +367,33 @@ function createExpressRouter(config) {
     res.type('html').send(render(base));
   });
 
-  // SSE streaming chat
-  router.post(basePath + '/api/chat', async (req, res) => {
+  // SSE streaming chat: method → rate limit → body limit/parse → engine
+  router.all(basePath + '/api/chat', methodGuard('POST'), (req, res, next) => {
+    const view = requestView(req.method, req.originalUrl || req.url, req.headers, req.socket.remoteAddress);
+    if (!guard.allowChat(view)) {
+      res.status(429).json(ERROR_RATE_LIMITED);
+      return;
+    }
+    const body = preParsedBody(view, req, res);
+    if (!body) return;
+    next();
+  }, async (req, res) => {
     const { message, sessionId } = req.body;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
 
     const sid = sessionId || ('session-' + Date.now());
-    const callback = createSseCallback(res);
-
-    try {
-      await engine.chat(message, sid, callback);
-    } catch (e) {
-      callback.onError('Internal error: ' + e.message);
-    }
-    res.end();
+    await runChat(engine, res, message, sid);
   });
 
   // Clear conversation
-  router.post(basePath + '/api/clear', (req, res) => {
+  router.all(basePath + '/api/clear', methodGuard('POST'), (req, res, next) => {
+    const view = requestView(req.method, req.originalUrl || req.url, req.headers, req.socket.remoteAddress);
+    const body = preParsedBody(view, req, res);
+    if (!body) return;
+    next();
+  }, (req, res) => {
     const { sessionId } = req.body;
     if (sessionId) engine.clearSession(sessionId);
     res.json({ status: 'cleared' });
@@ -144,26 +412,39 @@ function createExpressRouter(config) {
   return router;
 }
 
+// ==================== Raw HTTP ====================
+
 /**
  * Create a plain HTTP handler function (for use with http.createServer).
+ * Returns true when the request was handled, false to let the host respond.
  */
 function createHttpHandler(config) {
   const cfg = new AgentConfig(config || {});
+  if (!cfg.enabled) {
+    return async () => false; // routes not mounted → host answers 404
+  }
   const engine = getEngine(cfg);
+  const guard = new RequestGuard(cfg);
+  const base = cfg.basePath;
 
   return async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host}`);
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const path = url.pathname;
-    const base = cfg.basePath;
+    const view = requestView(req.method, req.url, req.headers, req.socket && req.socket.remoteAddress);
 
-    // CORS preflight for all agent routes
-    if (path.startsWith(base)) {
-      applyCorsHeaders(res);
-      if (req.method === 'OPTIONS') {
-        res.writeHead(204);
-        res.end();
-        return true;
-      }
+    // Every agent route: CORS, preflight without auth, then auth.
+    if (!isUnderBase(view, base)) return false;
+
+    const cors = guard.corsHeaders();
+    for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
+    if (guard.isPreflight(view)) {
+      res.writeHead(204);
+      res.end();
+      return true;
+    }
+    if (!guard.authorized(view)) {
+      sendJsonRaw(res, 401, ERROR_UNAUTHORIZED);
+      return true;
     }
 
     // Chat UI
@@ -173,90 +454,135 @@ function createHttpHandler(config) {
       return true;
     }
 
-    // SSE streaming chat
-    if (path === base + '/api/chat' && req.method === 'POST') {
-      let body = '';
-      for await (const chunk of req) body += chunk;
-      const { message, sessionId } = JSON.parse(body);
+    const isChat = path === base + '/api/chat';
+    const isClear = path === base + '/api/clear';
+    if (!isChat && !isClear) {
+      // Health check
+      if (path === base + '/api/health' && req.method === 'GET') {
+        sendJsonRaw(res, 200, { status: 'ok', agent: 'nodejs-debug-agent' });
+        return true;
+      }
+      // List tools
+      if (path === base + '/api/tools' && req.method === 'GET') {
+        sendJsonRaw(res, 200, { tools: engine.tools.allSchemas() });
+        return true;
+      }
+      return false;
+    }
 
+    // POST endpoints: method → rate limit (chat only) → body limit/parse → engine
+    if (req.method !== 'POST') {
+      sendJsonRaw(res, 405, ERROR_METHOD_NOT_ALLOWED, { Allow: 'POST' });
+      return true;
+    }
+    if (isChat && !guard.allowChat(view)) {
+      sendJsonRaw(res, 429, ERROR_RATE_LIMITED);
+      return true;
+    }
+
+    const tooLargeHeaders = { Connection: 'close' };
+    if (guard.exceedsDeclaredLength(view)) {
+      sendJsonRaw(res, 413, ERROR_TOO_LARGE, tooLargeHeaders);
+      return true;
+    }
+
+    const read = await guard.readBody(req);
+    if (!read.ok) {
+      if (read.tooLarge) sendJsonRaw(res, 413, ERROR_TOO_LARGE, tooLargeHeaders);
+      else if (!res.writableEnded) sendJsonRaw(res, 400, ERROR_INVALID_JSON);
+      return true;
+    }
+    const parsed = guard.parseJson(read.body);
+    if (!parsed.ok) {
+      sendJsonRaw(res, parsed.status, parsed.body);
+      return true;
+    }
+
+    if (isChat) {
+      const { message, sessionId } = parsed.value;
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive',
       });
-
       const sid = sessionId || ('session-' + Date.now());
-      const callback = createSseCallback(res);
-
-      try {
-        await engine.chat(message, sid, callback);
-      } catch (e) {
-        callback.onError('Internal error: ' + e.message);
-      }
-      res.end();
+      await runChat(engine, res, message, sid);
       return true;
     }
 
     // Clear conversation
-    if (path === base + '/api/clear' && req.method === 'POST') {
-      let body = '';
-      for await (const chunk of req) body += chunk;
-      const { sessionId } = JSON.parse(body);
-      if (sessionId) engine.clearSession(sessionId);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'cleared' }));
-      return true;
-    }
-
-    // Health check
-    if (path === base + '/api/health' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', agent: 'nodejs-debug-agent' }));
-      return true;
-    }
-
-    // List tools
-    if (path === base + '/api/tools' && req.method === 'GET') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ tools: engine.tools.allSchemas() }));
-      return true;
-    }
-
-    return false;
+    const { sessionId } = parsed.value;
+    if (sessionId) engine.clearSession(sessionId);
+    sendJsonRaw(res, 200, { status: 'cleared' });
+    return true;
   };
 }
 
+// ==================== Fastify ====================
+
 /**
- * Fastify plugin.
+ * Fastify plugin. Register it with fastify.register(createFastifyPlugin(cfg))
+ * so the auth/CORS hook is scoped to the agent's routes.
  */
 function createFastifyPlugin(config) {
   const cfg = new AgentConfig(config || {});
+  const guard = new RequestGuard(cfg);
+
+  if (!cfg.enabled) {
+    return async function () {}; // routes not mounted
+  }
   const engine = getEngine(cfg);
 
   return async function (fastify, opts) {
+    fastify.addHook('onRequest', async (req, reply) => {
+      const view = viewFromIncoming(req.raw);
+      if (!isUnderBase(view, cfg.basePath)) return;
+      const cors = guard.corsHeaders();
+      for (const [k, v] of Object.entries(cors)) reply.header(k, v);
+      if (guard.isPreflight(view)) {
+        return reply.code(204).send();
+      }
+      if (!guard.authorized(view)) {
+        return reply.code(401).send(ERROR_UNAUTHORIZED);
+      }
+    });
+
+    const preParsedBody = (req, reply) => {
+      const view = viewFromIncoming(req.raw);
+      if (guard.exceedsDeclaredLength(view)) {
+        return reply.code(413).send(ERROR_TOO_LARGE);
+      }
+      if (!guard.isValidParsedBody(req.body)) {
+        return reply.code(400).send(ERROR_INVALID_JSON);
+      }
+      return null;
+    };
+
     fastify.get(cfg.basePath, async (req, reply) => {
-      reply.type('html').send(render(cfg.basePath));
+      return reply.type('html').send(render(cfg.basePath));
     });
 
     fastify.post(cfg.basePath + '/api/chat', async (req, reply) => {
+      const view = viewFromIncoming(req.raw);
+      if (!guard.allowChat(view)) {
+        return reply.code(429).send(ERROR_RATE_LIMITED);
+      }
+      const rejected = preParsedBody(req, reply);
+      if (rejected) return rejected;
+
       const { message, sessionId } = req.body;
       reply.raw.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
       });
-
       const sid = sessionId || ('session-' + Date.now());
-      const callback = createSseCallback(reply.raw);
-
-      try {
-        await engine.chat(message, sid, callback);
-      } catch (e) {
-        callback.onError('Internal error: ' + e.message);
-      }
-      reply.raw.end();
+      await runChat(engine, reply.raw, message, sid);
+      return reply;
     });
 
     fastify.post(cfg.basePath + '/api/clear', async (req, reply) => {
+      const rejected = preParsedBody(req, reply);
+      if (rejected) return rejected;
       const { sessionId } = req.body;
       if (sessionId) engine.clearSession(sessionId);
       return { status: 'cleared' };
@@ -272,39 +598,77 @@ function createFastifyPlugin(config) {
   };
 }
 
+// ==================== Koa ====================
+
 /**
  * Koa middleware.
  * Usage: app.use(createKoaMiddleware({ llm: { ... } }))
  */
 function createKoaMiddleware(config) {
   const cfg = new AgentConfig(config || {});
+  const guard = new RequestGuard(cfg);
+  if (!cfg.enabled) {
+    return async function (ctx, next) { await next(); }; // routes not mounted
+  }
   const engine = getEngine(cfg);
+  const base = cfg.basePath;
 
   return async function (ctx, next) {
-    const path = ctx.path;
-    const base = cfg.basePath;
+    const view = requestView(ctx.method, ctx.url, ctx.headers, ctx.req.socket && ctx.req.socket.remoteAddress);
 
-    // CORS for all agent routes
-    if (path.startsWith(base)) {
-      ctx.set('Access-Control-Allow-Origin', '*');
-      ctx.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      ctx.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (!isUnderBase(view, base)) {
+      await next();
+      return;
+    }
 
-      if (ctx.method === 'OPTIONS') {
-        ctx.status = 204;
-        return;
-      }
+    // CORS for all agent routes; preflight needs no auth.
+    const cors = guard.corsHeaders();
+    for (const [k, v] of Object.entries(cors)) ctx.set(k, v);
+    if (guard.isPreflight(view)) {
+      ctx.status = 204;
+      return;
+    }
+    if (!guard.authorized(view)) {
+      ctx.status = 401;
+      ctx.body = ERROR_UNAUTHORIZED;
+      return;
     }
 
     // Chat UI
-    if ((path === base || path === base + '/') && ctx.method === 'GET') {
+    if ((ctx.path === base || ctx.path === base + '/') && ctx.method === 'GET') {
       ctx.type = 'html';
       ctx.body = render(base);
       return;
     }
 
+    const reject = (status, payload) => {
+      ctx.status = status;
+      ctx.body = payload;
+    };
+
+    // POST endpoints: method → rate limit → body limit/parse → engine
+    if (ctx.path === base + '/api/chat' || ctx.path === base + '/api/clear') {
+      const isChat = ctx.path === base + '/api/chat';
+      if (ctx.method !== 'POST') {
+        reject(405, ERROR_METHOD_NOT_ALLOWED);
+        return;
+      }
+      if (isChat && !guard.allowChat(view)) {
+        reject(429, ERROR_RATE_LIMITED);
+        return;
+      }
+      if (guard.exceedsDeclaredLength(view)) {
+        reject(413, ERROR_TOO_LARGE);
+        return;
+      }
+      if (!guard.isValidParsedBody(ctx.request.body)) {
+        reject(400, ERROR_INVALID_JSON);
+        return;
+      }
+    }
+
     // SSE streaming chat
-    if (path === base + '/api/chat' && ctx.method === 'POST') {
+    if (ctx.path === base + '/api/chat' && ctx.method === 'POST') {
       const { message, sessionId } = ctx.request.body || {};
       ctx.status = 200;
       ctx.set('Content-Type', 'text/event-stream');
@@ -312,19 +676,12 @@ function createKoaMiddleware(config) {
       ctx.set('Connection', 'keep-alive');
 
       const sid = sessionId || ('session-' + Date.now());
-      const callback = createSseCallback(ctx.res);
-
-      try {
-        await engine.chat(message, sid, callback);
-      } catch (e) {
-        callback.onError('Internal error: ' + e.message);
-      }
-      ctx.res.end();
+      await runChat(engine, ctx.res, message, sid);
       return;
     }
 
     // Clear conversation
-    if (path === base + '/api/clear' && ctx.method === 'POST') {
+    if (ctx.path === base + '/api/clear' && ctx.method === 'POST') {
       const { sessionId } = ctx.request.body || {};
       if (sessionId) engine.clearSession(sessionId);
       ctx.body = { status: 'cleared' };
@@ -332,13 +689,13 @@ function createKoaMiddleware(config) {
     }
 
     // Health check
-    if (path === base + '/api/health' && ctx.method === 'GET') {
+    if (ctx.path === base + '/api/health' && ctx.method === 'GET') {
       ctx.body = { status: 'ok', agent: 'nodejs-debug-agent' };
       return;
     }
 
     // List tools
-    if (path === base + '/api/tools' && ctx.method === 'GET') {
+    if (ctx.path === base + '/api/tools' && ctx.method === 'GET') {
       ctx.body = { tools: engine.tools.allSchemas() };
       return;
     }
@@ -347,4 +704,13 @@ function createKoaMiddleware(config) {
   };
 }
 
-module.exports = { createExpressRouter, createHttpHandler, createFastifyPlugin, createKoaMiddleware, getEngine };
+module.exports = {
+  createExpressRouter,
+  createHttpHandler,
+  createFastifyPlugin,
+  createKoaMiddleware,
+  getEngine,
+  RequestGuard,
+  RateLimiter,
+  clientIP,
+};

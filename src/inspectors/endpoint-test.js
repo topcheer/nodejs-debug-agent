@@ -1,6 +1,11 @@
 'use strict';
 
-const { debugTool } = require('../tool-registry');
+const {
+  debugTool,
+  isSafeHttpMethod,
+  mutatingToolsAllowed,
+  mutatingDisabledError,
+} = require('../tool-registry');
 
 // --- Registry of routes tested and their base URL ---
 const testedRoutes = new Set(); // 'METHOD /path'
@@ -29,6 +34,71 @@ function getBaseUrl() {
  */
 function recordTestedRoute(method, path) {
   testedRoutes.add(`${method.toUpperCase()} ${path}`);
+}
+
+// ── Target validation (SSRF guard) ─────────────────────────────
+//
+// A relative path is always resolved against the app's own base URL. An
+// absolute URL is only accepted when its scheme is http/https AND its host is
+// loopback or explicitly allowlisted via DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS
+// (comma-separated, exact host match, case-insensitive). Anything else — the
+// cloud metadata service, internal network, file://, ftp:// — is rejected
+// before any request is made.
+
+const ERR_TARGET_REJECTED = 'endpoint target rejected: only loopback hosts or hosts in DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS are allowed';
+
+// Anything with a scheme prefix ("http://", "file:///", "http:evil") is treated
+// as absolute; everything else is a path on the app's own base URL.
+const ABSOLUTE_URL_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+function isLoopbackHost(hostname) {
+  const host = String(hostname).toLowerCase();
+  if (host === 'localhost' || host === '::1' || host === '[::1]') return true;
+  // 127.0.0.0/8 (the WHATWG URL parser already normalises forms like 127.1)
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return false;
+  const octets = m.slice(1).map(Number);
+  return octets[0] === 127 && octets.every(o => o <= 255);
+}
+
+function allowedHosts() {
+  const raw = process.env.DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS || '';
+  return new Set(raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+}
+
+/**
+ * Validate and resolve a request target.
+ * @returns {{ url?: string, error?: string }} the URL to fetch, or an error.
+ */
+function resolveEndpointTarget(path) {
+  if (!ABSOLUTE_URL_RE.test(path)) {
+    return { url: `${getBaseUrl()}${path}` };
+  }
+  let parsed;
+  try {
+    parsed = new URL(path);
+  } catch {
+    return { error: ERR_TARGET_REJECTED };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { error: ERR_TARGET_REJECTED };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!isLoopbackHost(host) && !allowedHosts().has(host)) {
+    return { error: ERR_TARGET_REJECTED };
+  }
+  return { url: parsed.href };
+}
+
+/**
+ * Gate a request before it is sent. Returns an error string to refuse it, or
+ * null when it may proceed: non-safe methods need mutating tools enabled.
+ */
+function endpointRefusal(httpMethod, path) {
+  if (!isSafeHttpMethod(httpMethod) && !mutatingToolsAllowed()) {
+    return mutatingDisabledError(`${httpMethod} ${path}`);
+  }
+  return null;
 }
 
 /**
@@ -88,7 +158,17 @@ debugTool('test_endpoint', 'Make an HTTP request to your own application and ret
 
     const httpMethod = (method || 'GET').toUpperCase();
     const baseUrl = getBaseUrl();
-    const url = path.startsWith('http') ? path : `${baseUrl}${path}`;
+
+    const refusal = endpointRefusal(httpMethod, path);
+    if (refusal) {
+      return { error: refusal, url: path, method: httpMethod };
+    }
+
+    const target = resolveEndpointTarget(path);
+    if (target.error) {
+      return { error: target.error, url: path, method: httpMethod };
+    }
+    const url = target.url;
     const start = Date.now();
 
     const fetchOptions = { method: httpMethod, headers: {} };
@@ -180,8 +260,13 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
 
       try {
         const httpMethod = (test.method || 'GET').toUpperCase();
-        const baseUrl = getBaseUrl();
-        const url = test.path.startsWith('http') ? test.path : `${baseUrl}${test.path}`;
+        // Refusals are reported per entry (caught below) so the remaining
+        // tests still run.
+        const refusal = endpointRefusal(httpMethod, test.path);
+        if (refusal) throw new Error(refusal);
+        const target = resolveEndpointTarget(test.path);
+        if (target.error) throw new Error(target.error);
+        const url = target.url;
         const start = Date.now();
 
         const fetchOptions = {
@@ -300,4 +385,4 @@ debugTool('get_endpoint_coverage', 'Compare registered application routes agains
   }
 );
 
-module.exports = { setBaseUrl, getBaseUrl, testedRoutes };
+module.exports = { setBaseUrl, getBaseUrl, testedRoutes, resolveEndpointTarget };

@@ -177,7 +177,7 @@ http://localhost:3000/agent
 |------|-------------|
 | `get_log_buffer` | Recent log entries from the built-in ring buffer (console capture) |
 | `get_log_level` | Current log level for registered loggers (winston, pino, bunyan) |
-| `set_log_level` | Dynamically change the log level of a registered logger |
+| `set_log_level` | Dynamically change the log level of a registered logger *(mutating, off by default)* |
 | `get_log_transports` | List configured transports/handlers for registered loggers |
 
 ### Cache Inspector
@@ -185,7 +185,7 @@ http://localhost:3000/agent
 |------|-------------|
 | `get_cache_stats` | Stats for registered caches (hit rate, miss count, key count) |
 | `get_cache_keys` | List keys from a registered cache with optional prefix filter |
-| `clear_cache` | Clear all entries from a registered cache |
+| `clear_cache` | Clear all entries from a registered cache *(mutating, off by default)* |
 
 ### Outbound HTTP Inspector
 | Tool | Description |
@@ -249,7 +249,7 @@ http://localhost:3000/agent
 ### Endpoint Testing Inspector (v0.6.0)
 | Tool | Description |
 |------|-------------|
-| `test_endpoint` | Make an HTTP request to own app, return full response (status, headers, body) |
+| `test_endpoint` | Make an HTTP request to own app, return full response (status, headers, body). Only loopback / allowlisted hosts; non-GET/HEAD/OPTIONS needs `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` |
 | `batch_test_endpoints` | Test multiple endpoints in one call with aggregated results |
 | `get_endpoint_coverage` | Compare registered routes vs tested endpoints (coverage report) |
 
@@ -313,6 +313,69 @@ DebugAgent.registerTool('check_redis', 'Check Redis connection', async () => {
 | `LLM_MODEL` | `glm-5.2` | Model name |
 | `LLM_MAX_TOOL_ROUNDS` | `25` | Max tool-calling rounds |
 | `LLM_CONTEXT_WINDOW_TOKENS` | `100000` | Context window size |
+| `DEBUG_AGENT_ENABLED` | `true` | Set `false` to make every `/agent` route answer 404 |
+| `DEBUG_AGENT_BASE_PATH` | `/agent` | Mount path |
+| `DEBUG_AGENT_API_KEY` | *(empty = no auth)* | When set, the UI and all `/agent/api/*` require this key |
+| `DEBUG_AGENT_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin`; with an API key set, `*` means same-origin only |
+| `DEBUG_AGENT_MAX_SESSIONS` | `200` | In-memory session cap (least-recently-active evicted first) |
+| `DEBUG_AGENT_SESSION_TTL_SECONDS` | `3600` | Drop a session's history after this much inactivity |
+| `DEBUG_AGENT_MAX_HISTORY` | `100` | Stored messages per session (oldest whole rounds dropped) |
+| `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond) |
+| `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond) |
+| `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
+| `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target with an absolute URL (exact host match, case-insensitive). Loopback is always allowed |
+
+The same settings can be passed programmatically (`camelCase`) to any of the
+integration entry points — the key is never serialized with the config object:
+
+```javascript
+app.use(createExpressRouter({
+  enabled: true,
+  apiKey: process.env.DEBUG_AGENT_API_KEY,   // '' = no auth
+  corsOrigin: '*',                            // '*' + apiKey = same-origin only
+  maxSessions: 200, sessionTtlSeconds: 3600, maxHistoryMessages: 100,
+  maxBodyBytes: 1048576, rateLimitPerMinute: 60,
+  allowMutatingTools: false,                  // opt in to tools that change state
+}));
+```
+
+### Troubleshooting is read-only by default
+
+Only read-only tools are offered to the model. Mutating tools (`trigger_gc`,
+`set_log_level`, `clear_cache`) are hidden from the tool list and `/agent/api/tools`,
+and refused with a `disabled` error until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
+Endpoint testing still works for `GET`/`HEAD`/`OPTIONS` and only targets loopback
+hosts (`localhost`, `127.0.0.0/8`, `::1`) or hosts listed in
+`DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS`; anything else — the cloud metadata service,
+internal network, `file://` — is rejected before a request is made. Relative paths
+are resolved against the app's own base URL as before. Starting without
+`DEBUG_AGENT_API_KEY` logs a one-line warning to stderr; it does not change
+behaviour.
+
+> **Upgrade note (breaking):** before this change the mutating tools above were
+available by default. After upgrading they are hidden from the model and refused
+with a `disabled` error; calls with `POST`/`PUT`/`PATCH`/`DELETE` through the
+endpoint-testing tools are refused in the same way. Set
+`DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true` to restore the previous behaviour.
+
+### Security in production
+
+By default the agent has **no authentication** and allows any origin — fine on a
+developer laptop, not on a reachable port. Before exposing it:
+
+```bash
+export DEBUG_AGENT_API_KEY=$(openssl rand -hex 32)   # required on every agent route
+export DEBUG_AGENT_ENABLED=false                     # or switch it off entirely in prod
+```
+
+With a key set, present it as `Authorization: Bearer <key>`, `X-API-Key: <key>`,
+or open the UI as `/agent?api_key=<key>` (the page then sends it as a Bearer
+header). CORS becomes same-origin only unless `DEBUG_AGENT_CORS_ORIGIN` names an
+explicit origin. `POST /api/chat` is rate-limited per client IP (first
+`X-Forwarded-For` hop when behind a proxy — only trust it behind one you control).
+Oversized request bodies answer `413`, malformed JSON `400`; the agent is never
+mounted at all when `DEBUG_AGENT_ENABLED=false`. All of this is enforced the same
+way by the Express router, Fastify plugin, raw HTTP handler and Koa middleware.
 
 ## Run the Demo
 

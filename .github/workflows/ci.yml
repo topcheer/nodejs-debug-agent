@@ -36,6 +36,9 @@ jobs:
             console.log('OK: '+count+' tools registered');
           "
 
+      - name: Run tests (smoke + production hardening)
+        run: npm test
+
       - name: Test demo build
         run: |
           cd demo && npm install && node -e "require('./app.js'); process.exit(0)" &

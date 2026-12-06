@@ -7,12 +7,22 @@
  * Equivalent to Spring's ChatSession.
  */
 
+// defaultMaxHistory is the per-session message cap unless configured otherwise.
+const defaultMaxHistory = 100;
+
 class ChatSession {
-  constructor(sessionId) {
+  /**
+   * @param {string} sessionId
+   * @param {object} [opts] - { maxHistory }: caps stored messages; 0 = unlimited.
+   */
+  constructor(sessionId, opts = {}) {
     this.sessionId = sessionId;
     this.createdAt = Date.now();
     this.messages = [];
     this.lastActiveAt = this.createdAt;
+
+    /** MaxHistory caps len(messages); 0 means unlimited. */
+    this.maxHistory = opts.maxHistory ?? defaultMaxHistory;
 
     /** Token usage from the most recent LLM API response. */
     this.lastTokenUsage = null;
@@ -26,7 +36,29 @@ class ChatSession {
 
   addMessage(message) {
     this.messages.push(message);
+    this._trimHistory();
     this.lastActiveAt = Date.now();
+  }
+
+  /**
+   * Drop the oldest whole rounds until messages.length <= maxHistory.
+   * Cuts only happen at a `user` message boundary so the remaining history never
+   * starts with an assistant tool_call or an orphaned tool result (which the LLM
+   * API rejects). If no safe cut point exists the history is left untouched.
+   */
+  _trimHistory() {
+    if (this.maxHistory <= 0 || this.messages.length <= this.maxHistory) return;
+    while (this.messages.length > this.maxHistory) {
+      let cut = -1;
+      for (let i = 1; i < this.messages.length; i++) {
+        if (this.messages[i].role === 'user') {
+          cut = i;
+          break;
+        }
+      }
+      if (cut < 0) return;
+      this.messages = this.messages.slice(cut);
+    }
   }
 
   /**

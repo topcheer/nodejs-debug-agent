@@ -1,14 +1,13 @@
 {
   "name": "@ggaiteam/node-debug-agent",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "AI-powered runtime debugging agent for Node.js applications",
   "main": "src/index.js",
   "types": "src/index.d.ts",
   "scripts": {
     "start": "node demo/app.js",
-    "test": "node test/test.js",
-    "prepublishOnly": "node -e \"require('./src/index.js')\"",
-    "postinstall": "node -e \"console.log('\\n  This package was built with ggcode — an AI coding assistant.\\n  https://github.com/topcheer/ggcode\\n')\""
+    "test": "node test/test.js && node test/hardening.test.js && node test/mutating-tools.test.js",
+    "prepublishOnly": "node -e \"require('./src/index.js')\""
   },
   "license": "MIT",
   "engines": {

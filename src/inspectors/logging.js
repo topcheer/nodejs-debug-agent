@@ -1,6 +1,6 @@
 'use strict';
 
-const { debugTool } = require('../tool-registry');
+const { debugTool, debugMutatingTool } = require('../tool-registry');
 
 // --- In-memory ring buffer for captured logs ---
 const MAX_LOGS = 100;
@@ -162,8 +162,8 @@ debugTool('get_log_level', 'Get current log level for registered loggers (winsto
   }
 );
 
-// set_log_level — dynamically change log level
-debugTool('set_log_level', 'Dynamically change the log level of a registered logger', {
+// set_log_level — dynamically change log level (mutating: changes host logger state)
+debugMutatingTool('set_log_level', 'Dynamically change the log level of a registered logger', {
   logger_name: { type: 'string', description: 'Name of the registered logger', required: true },
   level: { type: 'string', description: 'New log level (debug, info, warn, error)', required: true },
 })(
