@@ -66,7 +66,7 @@ http://localhost:3000/agent
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **101 diagnostic tools** across **39 inspectors**
+- **101 diagnostic tools** across **39 inspectors** (98 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
 ## Inspectors & Tools (101)
@@ -74,17 +74,17 @@ http://localhost:3000/agent
 ### Runtime Inspector
 | Tool | Description |
 |------|-------------|
-| `get_memory_usage` | process.memoryUsage() — RSS, heap, external |
-| `get_cpu_usage` | process.cpuUsage() — user and system time |
-| `get_uptime` | Process uptime and Node.js version |
-| `get_event_loop_lag` | Event loop lag via perf_hooks |
+| `get_heap_stats` | v8.getHeapStatistics() — total/used/available heap |
+| `trigger_gc` | Trigger garbage collection and show before/after comparison *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
+| `get_system_info` | Hostname, load average, CPU cores |
+| `get_v8_flags` | Get V8 engine flags and Harmony features status |
 
 ### V8 Heap Inspector
 | Tool | Description |
 |------|-------------|
-| `get_heap_stats` | v8.getHeapStatistics() — total/used/available heap |
 | `get_heap_space_stats` | v8.getHeapSpaceStatistics() — per-space breakdown |
 | `get_heap_code_stats` | v8.getHeapCodeStatistics() — code and bytecode stats |
+| `get_heap_snapshot_stats` | Get detailed V8 heap statistics: total, used, free, external memory, and V8 internal counts |
 
 ### Active Handles Inspector
 | Tool | Description |
@@ -98,7 +98,7 @@ http://localhost:3000/agent
 |------|-------------|
 | `get_process_info` | PID, platform, arch, Node version, uptime |
 | `get_resource_usage` | process.resourceUsage() details |
-| `get_env_variables` | Environment variables (masked secrets) |
+| `get_event_loop_lag` | Event loop lag via perf_hooks |
 
 ### Modules Inspector
 | Tool | Description |
@@ -110,14 +110,14 @@ http://localhost:3000/agent
 | Tool | Description |
 |------|-------------|
 | `get_db_pool_status` | Connection pool stats (pg, mysql2, mongodb) |
-| `get_db_query_stats` | Query count, avg duration, slow query detection |
 
 ### Framework Inspector
 | Tool | Description |
 |------|-------------|
 | `get_routes` | List Express/Fastify routes |
 | `get_middleware` | List middleware stack |
-| `get_app_config` | Application configuration |
+| `get_installed_packages` | List installed npm packages from package.json |
+| `get_environment_variables` | List environment variables (potential secrets masked) |
 
 ### HTTP Tracker Inspector
 | Tool | Description |
@@ -130,17 +130,17 @@ http://localhost:3000/agent
 ### System Inspector
 | Tool | Description |
 |------|-------------|
-| `get_system_info` | Hostname, load average, CPU cores |
 | `get_disk_usage` | Disk usage for working directory |
-| `get_os_uptime` | OS uptime, free memory, load averages |
+| `get_cpu_info` | Get CPU information: cores, model, load average |
+| `get_uptime` | Process uptime and Node.js version |
 
 ### Redis Inspector
 | Tool | Description |
 |------|-------------|
 | `get_redis_info` | Redis server info: memory, connected clients, role |
-| `get_redis_keys` | Scan Redis keyspace with pattern and count |
-| `get_redis_slowlog` | Redis slow query log entries |
-| `get_redis_client_stats` | Per-client connection stats and command stats |
+| `get_redis_pool_stats` | Get Redis connection pool/client stats for all registered ioredis or node-redis clients (connection name, host, port, status) |
+| `get_redis_latency` | Measure Redis PING latency over 10 samples, reporting min/avg/max in milliseconds |
+| `get_redis_db_size` | Execute the Redis DBSIZE command to get the total number of keys in the current database |
 
 ### Express Routes Inspector
 | Tool | Description |
@@ -158,19 +158,19 @@ http://localhost:3000/agent
 | Tool | Description |
 |------|-------------|
 | `get_mongoose_models` | List Mongoose models with schema field definitions |
-| `get_mongoose_indexes` | List indexes and connection state per model |
+| `get_mongoose_connections` | List Mongoose connection states (readyState, host, port, db name) for all connections |
 
 ### BullMQ Inspector
 | Tool | Description |
 |------|-------------|
-| `get_bullmq_queues` | List BullMQ queues with job counts (active, waiting, completed) |
-| `get_bullmq_jobs` | Inspect jobs in a queue with status filter and payload |
+| `get_bull_queues` | List registered Bull/BullMQ queues with job counts (active, completed, delayed, failed, pending/waiting) |
+| `get_bull_queue_stats` | Get per-queue throughput metrics for Bull/BullMQ queues (processed, failed totals, throughput, rates) |
 
 ### Cluster Inspector
 | Tool | Description |
 |------|-------------|
-| `get_cluster_workers` | List cluster workers with PID, state, and isPrimary flag |
-| `get_worker_resource_usage` | Per-worker memory and CPU usage |
+| `get_cluster_info` | Get Node.js cluster module information: isMaster/isPrimary, worker count, worker IDs, and per-worker status |
+| `get_worker_threads` | List Node.js worker_threads status: active worker threads, their thread IDs, resource limits, and message ports |
 
 ### Logging Inspector
 | Tool | Description |
@@ -219,80 +219,114 @@ http://localhost:3000/agent
 |------|-------------|
 | `get_perf_entries` | PerformanceObserver entries (GC, function, measure marks) |
 
-### Deadlock & Lock Contention Inspector (v0.6.0)
+### Deadlock & Lock Contention Inspector
 | Tool | Description |
 |------|-------------|
 | `get_lock_contention` | Mutex/RWLock contention stats (wait time, hold time, acquisition count) |
-| `detect_deadlock` | Analyze all async operations for deadlock patterns (circular wait detection) |
-| `get_mutex_stats` | Per-lock statistics: total acquisitions, contentions, average wait time |
+| `get_event_loop_blocked` | Measure event loop blocking using perf_hooks monitorEventLoopDelay. Shows min/max/mean/p99 blocking time in milliseconds. Flags as "blocked" if p99 > 100ms. |
+| `get_blocked_operations` | Detect synchronous operations that block the event loop. Tracks sync I/O, long-running CPU tasks, and timer delays. Reports recent blocking events and sync I/O detection. |
 
-### Database Migration Inspector (v0.6.0)
+### Database Migration Inspector
 | Tool | Description |
 |------|-------------|
 | `get_migration_status` | Current schema version, applied count, last migration applied |
 | `get_pending_migrations` | Migrations not yet applied (version, description, dependencies) |
 | `get_migration_history` | Applied migration history (version, applied_at, duration_ms) |
 
-### Configuration Inspector (v0.6.0)
+### Configuration Inspector
 | Tool | Description |
 |------|-------------|
 | `get_config_snapshot` | All registered config values (sensitive keys masked) |
-| `get_env_vars_masked` | Process environment variables with secret values redacted |
 | `get_config_sources` | Config source hierarchy (env, file, defaults) with effective values |
+| `get_env_vars` | Get process.env environment variables with optional prefix filter. Sensitive values (password, secret, token, api_key, etc.) are automatically masked as "***". |
 
-### Feature Flags Inspector (v0.6.0)
+### Feature Flags Inspector
 | Tool | Description |
 |------|-------------|
 | `get_feature_flags` | List all registered feature flags with current state |
-| `evaluate_feature_flag` | Evaluate a specific flag for a given context/user |
+| `evaluate_flag` | Evaluate a feature flag for a specific user/context. If the flag has a registered evaluator function, it will be called with the context. Otherwise returns the registered state. |
 
-### Endpoint Testing Inspector (v0.6.0)
+### Endpoint Testing Inspector
 | Tool | Description |
 |------|-------------|
 | `test_endpoint` | Make an HTTP request to own app, return full response (status, headers, body). Only loopback / allowlisted hosts; non-GET/HEAD/OPTIONS needs `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` |
 | `batch_test_endpoints` | Test multiple endpoints in one call with aggregated results |
 | `get_endpoint_coverage` | Compare registered routes vs tested endpoints (coverage report) |
 
-### Connection Pool Inspector (v0.6.0)
+### Connection Pool Inspector
 | Tool | Description |
 |------|-------------|
 | `get_pool_details` | Detailed DB pool stats (pool size, active, idle, waiting, max) |
 | `detect_pool_leaks` | Heuristic leak detection (growing pool, high wait ratio, saturation) |
 | `get_pool_wait_stats` | Connection acquire wait stats (avg, P95, max wait, timeout count) |
 
-### CPU Profiler Inspector (v0.7.0)
+### CPU Profiler Inspector
 | Tool | Description |
 |------|-------------|
 | `start_cpu_profile` | Start a CPU profiling session |
 | `stop_cpu_profile` | Stop CPU profiling and return collected profile data |
 | `get_top_functions` | Get top CPU-consuming functions from the current profile |
 
-### Memory Leak Detector Inspector (v0.7.0)
+### Memory Leak Detector Inspector
 | Tool | Description |
 |------|-------------|
 | `take_heap_snapshot` | Capture a V8 heap snapshot for leak analysis |
 | `compare_heap_snapshots` | Compare two heap snapshots to identify object growth |
 | `get_leak_candidates` | Identify objects likely to be memory leaks |
 
-### Deployment/Build Info Inspector (v0.7.0)
+### Deployment/Build Info Inspector
 | Tool | Description |
 |------|-------------|
 | `get_build_info` | Build version, commit hash, and package metadata |
 | `get_deployment_info` | Deployment environment, container, and orchestration metadata |
 | `get_runtime_version` | Node.js/V8 runtime version and feature flags |
 
-### Snapshot & Diff Inspector (v0.7.0)
+### Snapshot & Diff Inspector
 | Tool | Description |
 |------|-------------|
 | `take_snapshot` | Capture a runtime state snapshot |
 | `compare_snapshots` | Compare two snapshots to identify state changes |
 | `list_snapshots` | List all saved snapshots with timestamps |
 
-### Service Registry Inspector (v0.7.0)
+### Service Registry Inspector
 | Tool | Description |
 |------|-------------|
 | `get_registered_services` | List all registered application services |
-| `get_service_dependencies` | Map service-to-service dependency graph |
+| `service_dependencies` | Show loaded modules from require.cache filtered to project modules (excludes node_modules internals). Useful for understanding the dependency graph. |
+
+### Error Tracking Inspector
+| Tool | Description |
+|------|-------------|
+| `get_recent_errors` | List recent uncaught exceptions and errors captured via process.on(uncaughtException), process.on(unhandledRejection), and Express error middleware. Shows timestamp, message, source, and stack trace. |
+| `get_error_stats` | Compute error statistics: total count, rate per minute, top error types, and breakdown by source. |
+| `get_error_patterns` | Group captured errors into patterns by message and stack signature. Shows recurring error patterns with occurrence counts and first/last seen timestamps. |
+
+### Health Inspector
+| Tool | Description |
+|------|-------------|
+| `get_health_status` | Run all registered health checks and return aggregate status (UP/DOWN per component). Reports overall status and individual component health. |
+| `get_health_detail` | Run a specific health check by component name and return detailed status information. |
+| `register_health_check` | Register a custom health check at runtime. The check function should return { status: "up"\|"down", detail?: any }. NOTE: This tool registers a health check identified by its name; call get_health_status to execute it. |
+
+### Scheduler Inspector
+| Tool | Description |
+|------|-------------|
+| `get_scheduled_jobs` | List registered cron/scheduled jobs from node-cron, node-schedule, or custom timers. Shows schedule, run count, last/next run, and status. |
+| `get_job_history` | Get recent execution history for a scheduled job. Shows last N runs with timestamp, status, duration, and errors. |
+
+### Security Inspector
+| Tool | Description |
+|------|-------------|
+| `get_auth_config` | List registered authentication configurations (passport strategies, JWT config, session settings, CORS config). Also auto-discovers passport strategies from require.cache. |
+| `get_active_sessions` | List active sessions from registered session stores (express-session, cookie-session). Returns session ID, user info, creation time, and expiry. |
+| `get_api_keys` | List registered API keys (masked) for debugging auth issues. Keys are masked for security, showing only first 4 and last 4 characters. |
+
+### WebSocket Inspector
+| Tool | Description |
+|------|-------------|
+| `get_ws_connections` | List active WebSocket connections from ws library or Socket.IO servers. Shows connection ID, remote address, uptime, and message counts. |
+| `get_ws_stats` | Get WebSocket statistics: total connections ever, active connections now, and total messages sent/received across all registered servers. |
+| `get_ws_rooms` | List Socket.IO rooms with member counts. Only applicable when Socket.IO is used. |
 
 ## Custom Tools
 
