@@ -96,7 +96,9 @@ function cfg(mut) {
   return c;
 }
 
-const MUTATING_BUILTINS = ['set_log_level', 'clear_cache', 'trigger_gc'];
+// register_health_check joined the list in round 2: it adds a runtime check that
+// every later get_health_status call executes (same gate as Go's register_logger).
+const MUTATING_BUILTINS = ['set_log_level', 'clear_cache', 'trigger_gc', 'register_health_check'];
 
 function schemaNames(schemas) {
   return new Set(schemas.map(s => s.function.name));

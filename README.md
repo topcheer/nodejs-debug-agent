@@ -1,12 +1,12 @@
 # Node.js Debug Agent
 
 [![@ggaiteam/node-debug-agent](https://img.shields.io/npm/v/@ggaiteam/node-debug-agent.svg)](https://www.npmjs.com/package/@ggaiteam/node-debug-agent)
-![Tools](https://img.shields.io/badge/tools-104-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-40-green)
+![Tools](https://img.shields.io/badge/tools-106-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-41-green)
 ![Node](https://img.shields.io/badge/Node.js-18%2B-339933)
 ![npm](https://img.shields.io/badge/npm-latest-CB3837)
 
-An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, and more — **104 diagnostic tools across 40 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, and more — **106 diagnostic tools across 41 inspectors**.
 
 ## Version Support
 
@@ -66,10 +66,10 @@ http://localhost:3000/agent
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **104 diagnostic tools** across **40 inspectors** (101 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **106 diagnostic tools** across **41 inspectors** (102 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (104)
+## Inspectors & Tools (106)
 
 ### Runtime Inspector
 | Tool | Description |
@@ -212,6 +212,17 @@ app.use((req, res, next) => {
 | `get_http_agents` | List http.Agent/https.Agent instances with connection pool stats |
 | `get_outbound_summary` | Summary of outbound HTTP calls (total, avg latency, error rate, top hosts) |
 
+### Network Inspector
+Answers "what are the defaults of the default outbound HTTP client, and can a hung
+downstream hang this process?" and "how does this process resolve names?".
+Both tools are read-only: `get_http_client_config` reads configuration only (no
+network I/O) and `get_dns_info` performs a DNS lookup only (no connection).
+
+| Tool | Description |
+|------|-------------|
+| `get_http_client_config` | Effective defaults of the default outbound HTTP client: `http.globalAgent` / `https.globalAgent` used by `http.request` (keep-alive, pool limits, socket timeout), proxy mode (`NODE_USE_ENV_PROXY`), TLS minimum version and `NODE_TLS_REJECT_UNAUTHORIZED=0`, plus the documented `fetch()` (undici) timeouts in notes. Same output keys as the other agents; warns about missing overall/connect/response timeouts and disabled TLS verification, and notes an unbounded connection pool |
+| `get_dns_info` | DNS lookup only (no connection): resolved IPs, resolution time, nameservers, search domains and `ndots`/options from `/etc/resolv.conf`, `dns.getServers()` and the default result order. Warns about slow resolution (> 500 ms) and Kubernetes-style `ndots` with several search domains |
+
 ### File Descriptor Inspector
 | Tool | Description |
 |------|-------------|
@@ -342,7 +353,7 @@ connections".
 |------|-------------|
 | `get_health_status` | Run all registered health checks and return aggregate status (UP/DOWN per component). Reports overall status and individual component health. |
 | `get_health_detail` | Run a specific health check by component name and return detailed status information. |
-| `register_health_check` | Register a custom health check at runtime. The check function should return { status: "up"\|"down", detail?: any }. NOTE: This tool registers a health check identified by its name; call get_health_status to execute it. |
+| `register_health_check` | Register a custom health check at runtime. The check function should return { status: "up"\|"down", detail?: any }. NOTE: This tool registers a health check identified by its name; call get_health_status to execute it *(mutating, off by default: it adds a check that every later get_health_status runs)* |
 
 ### Scheduler Inspector
 | Tool | Description |
@@ -392,7 +403,7 @@ DebugAgent.registerTool('check_redis', 'Check Redis connection', async () => {
 | `DEBUG_AGENT_MAX_HISTORY` | `100` | Stored messages per session (oldest whole rounds dropped) |
 | `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond) |
 | `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond) |
-| `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
+| `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `register_health_check`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target with an absolute URL (exact host match, case-insensitive). Loopback is always allowed |
 
 The same settings can be passed programmatically (`camelCase`) to any of the
@@ -412,7 +423,7 @@ app.use(createExpressRouter({
 ### Troubleshooting is read-only by default
 
 Only read-only tools are offered to the model. Mutating tools (`trigger_gc`,
-`set_log_level`, `clear_cache`) are hidden from the tool list and `/agent/api/tools`,
+`set_log_level`, `clear_cache`, `register_health_check`) are hidden from the tool list and `/agent/api/tools`,
 and refused with a `disabled` error until `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`.
 Endpoint testing still works for `GET`/`HEAD`/`OPTIONS` and only targets loopback
 hosts (`localhost`, `127.0.0.0/8`, `::1`) or hosts listed in

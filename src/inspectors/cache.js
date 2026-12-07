@@ -145,6 +145,9 @@ debugTool('get_cache_keys', 'List keys from a registered cache with optional pre
   prefix: { type: 'string', description: 'Only return keys starting with this prefix', required: false },
 })(
   async function getCacheKeys({ cache_name, prefix }) {
+    if (!cache_name) {
+      return { error: 'cache_name is required. Registered caches: ' + (caches.size > 0 ? [...caches.keys()].join(', ') : 'none') };
+    }
     const cache = caches.get(cache_name);
     if (!cache) {
       return { error: `No cache registered with name: ${cache_name}` };
@@ -163,6 +166,9 @@ debugMutatingTool('clear_cache', 'Clear all entries from a registered cache', {
   cache_name: { type: 'string', description: 'Name of the registered cache to clear', required: true },
 })(
   async function clearCache({ cache_name }) {
+    if (!cache_name) {
+      return { error: 'cache_name is required. Registered caches: ' + (caches.size > 0 ? [...caches.keys()].join(', ') : 'none') };
+    }
     const cache = caches.get(cache_name);
     if (!cache) {
       return { error: `No cache registered with name: ${cache_name}` };

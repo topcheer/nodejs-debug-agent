@@ -227,6 +227,9 @@ debugTool('compare_snapshots', 'Compare two metric snapshots by ID. Returns all 
   snapshot_id_2: { type: 'string', description: 'Second (later) snapshot ID', required: true },
 })(
   async function compareSnapshots({ snapshot_id_1, snapshot_id_2 }) {
+    if (!snapshot_id_1 || !snapshot_id_2) {
+      return { error: 'snapshot_id_1 and snapshot_id_2 are required. Use take_snapshot to record snapshots.' };
+    }
     const snap1 = snapshots.get(snapshot_id_1);
     const snap2 = snapshots.get(snapshot_id_2);
 

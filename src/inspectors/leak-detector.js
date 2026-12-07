@@ -179,6 +179,9 @@ debugTool('compare_heap_snapshots', 'Compare two heap snapshots by ID. Returns p
   snapshot_id_2: { type: 'string', description: 'Second (later) snapshot ID', required: true },
 })(
   async function compareHeapSnapshots({ snapshot_id_1, snapshot_id_2 }) {
+    if (!snapshot_id_1 || !snapshot_id_2) {
+      return { error: 'snapshot_id_1 and snapshot_id_2 are required. Use take_heap_snapshot to record snapshots.' };
+    }
     const snap1 = heapSnapshots.get(snapshot_id_1);
     const snap2 = heapSnapshots.get(snapshot_id_2);
 

@@ -1,6 +1,8 @@
 'use strict';
 
-const { debugTool } = require('../tool-registry');
+// register_health_check changes runtime state (it adds a check that every later
+// get_health_status call executes), so it is gated like Go's register_logger.
+const { debugTool, debugMutatingTool } = require('../tool-registry');
 
 // Registry of health checks
 const healthChecks = new Map();
@@ -102,7 +104,7 @@ debugTool('get_health_detail', 'Run a specific health check by component name an
 );
 
 // ── register_health_check ─────────────────────────────────────────
-debugTool('register_health_check', 'Register a custom health check at runtime. The check function should return { status: "up"|"down", detail?: any }. NOTE: This tool registers a health check identified by its name; call get_health_status to execute it.', {
+debugMutatingTool('register_health_check', 'Register a custom health check at runtime. The check function should return { status: "up"|"down", detail?: any }. NOTE: This tool registers a health check identified by its name; call get_health_status to execute it.', {
   name: { type: 'string', description: 'Identifier for this health check' },
   description: { type: 'string', description: 'Human-readable description of what this check does', required: false },
 })(

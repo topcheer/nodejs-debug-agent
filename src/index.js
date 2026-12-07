@@ -10,6 +10,7 @@ const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor, CompressionResult } = require('./context-compressor');
 const { createExpressRouter, createFastifyPlugin, createHttpHandler, createKoaMiddleware } = require('./middleware');
 const { recordRequest, beginRequest } = require('./inspectors/http-tracker');
+const { getHttpClientConfig, getDnsInfo } = require('./inspectors/http-client-config');
 
 // Load built-in inspectors
 require('./inspectors');
@@ -38,4 +39,10 @@ module.exports = {
   // (read back through get_recent_requests / get_active_requests).
   recordRequest,
   beginRequest,
+  // Network inspector: default outbound HTTP client defaults (no I/O) and a
+  // DNS lookup with resolver configuration (lookup only, no connection). The
+  // same results are available to the LLM through the get_http_client_config
+  // and get_dns_info tools.
+  getHttpClientConfig,
+  getDnsInfo,
 };

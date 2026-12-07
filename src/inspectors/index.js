@@ -41,3 +41,4 @@ require('./build-info');
 require('./snapshot');
 require('./service-registry');
 require('./resources');
+require('./http-client-config');

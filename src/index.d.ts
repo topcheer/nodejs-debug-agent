@@ -33,7 +33,7 @@ export interface AgentConfigOptions {
   maxBodyBytes?: number;
   /** POST /api/chat requests per client IP per minute (429 beyond); 0 = unlimited. */
   rateLimitPerMinute?: number;
-  /** Enable tools that change state (trigger_gc, set_log_level, clear_cache, non-safe endpoint tests). Default false. */
+  /** Enable tools that change state (trigger_gc, set_log_level, clear_cache, register_health_check, non-safe endpoint tests). Default false. */
   allowMutatingTools?: boolean;
   llm?: Partial<LLMConfig>;
 }
@@ -280,3 +280,76 @@ export function registerLock(name: string, lock: any): void;
 export function getBaseUrl(): string;
 export function setBaseUrl(url: string): void;
 export function resolveEndpointTarget(path: string): { url?: string; error?: string };
+
+// Network Inspector
+/** Proxy configuration of the default outbound HTTP client. */
+export interface HttpClientProxyInfo {
+  mode: 'env' | 'none' | 'fixed' | 'unknown';
+  http: string | null;
+  https: string | null;
+  no_proxy: string | null;
+}
+
+/** TLS defaults of the default outbound HTTP client. */
+export interface HttpClientTlsInfo {
+  min_version: string | null;
+  insecure_skip_verify: boolean | null;
+}
+
+/** Result of get_http_client_config / the get_http_client_config tool (timeouts in ms; null = none / not applicable, max_connections_per_host null = unlimited). */
+export interface HttpClientConfigInfo {
+  platform: string;
+  client: string;
+  connect_timeout_ms: number | null;
+  tls_handshake_timeout_ms: number | null;
+  response_header_timeout_ms: number | null;
+  read_timeout_ms: number | null;
+  write_timeout_ms: number | null;
+  overall_request_timeout_ms: number | null;
+  keep_alive: boolean | null;
+  keep_alive_timeout_ms: number | null;
+  max_idle_connections: number | null;
+  max_idle_connections_per_host: number | null;
+  max_connections_per_host: number | null;
+  proxy: HttpClientProxyInfo;
+  follows_redirects: boolean | null;
+  max_redirects: number | null;
+  tls: HttpClientTlsInfo;
+  notes: string[];
+  warnings: string[];
+}
+
+/**
+ * Effective defaults of the default outbound HTTP client (http.globalAgent /
+ * https.globalAgent, proxy mode, TLS, documented fetch() timeouts). Reads
+ * configuration only; never performs network I/O.
+ */
+export function getHttpClientConfig(): HttpClientConfigInfo;
+
+/** Options from resolv.conf `options` lines (ndots, timeout, attempts, flags ...). */
+export interface DnsResolverOptions {
+  [name: string]: number | string | boolean;
+}
+
+/** Result of getDnsInfo / the get_dns_info tool. */
+export interface DnsInfo {
+  hostname: string;
+  resolved_ips: string[] | null;
+  /** Lookup wall time; the lookup gives up after 5 s (reported as `error`). */
+  resolution_time_ms: number;
+  /** Human-readable resolution time. */
+  resolution_time: string;
+  nameservers: string[] | null;
+  search_domains: string[] | null;
+  resolver_options: DnsResolverOptions | null;
+  resolver_config_path: string | null;
+  error: string | null;
+  warnings: string[];
+  notes: string[];
+}
+
+/**
+ * Resolve a hostname (DNS lookup only - no connection is made) and report the
+ * resolver configuration. Failures are returned as `error`, never thrown.
+ */
+export function getDnsInfo(options?: { hostname?: string }): Promise<DnsInfo>;

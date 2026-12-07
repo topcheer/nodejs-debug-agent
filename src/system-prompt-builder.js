@@ -58,6 +58,8 @@ const CATEGORY_MAP = {
   recent_errors:  'Error Tracking',
   // Network
   outbound:       'Network & HTTP',
+  http_client:    'Network & HTTP',
+  dns:            'Network & HTTP',
   ws:             'WebSocket',
   // Cache
   cache:          'Cache',
