@@ -21,6 +21,29 @@ An AI-powered runtime debugging agent that embeds directly into your Node.js app
 
 > Requires Node.js 18+ for built-in `fetch()`, optional chaining (`?.`), and nullish coalescing (`??`).
 
+## Add it with an AI coding agent
+
+Paste the prompt below into your coding agent (Claude Code, Codex, Cursor, ggcode, Copilot, ...).
+It is self-contained: the agent detects your framework, mounts the debug agent, keeps secrets in the
+environment, verifies the build and reports back.
+
+```text
+Integrate the Node.js debug agent (@ggaiteam/node-debug-agent) into this repository. Full docs: https://github.com/topcheer/nodejs-debug-agent#quick-start
+
+Steps:
+1. Detect the framework and entry point: Express, Fastify, Koa, NestJS, raw http, or Next.js.
+2. Install the latest release: npm install @ggaiteam/node-debug-agent
+3. Mount the agent. The router already carries the /agent prefix, so do not add it again: Express app.use(createExpressRouter()); Fastify app.register(createFastifyPlugin()); Koa app.use(createKoaMiddleware()); raw http: const handler = createHttpHandler(), then http.createServer((req, res) => handler(req, res).then(handled => { if (!handled) /* serve the app normally */ })). For NestJS or Next.js use the Express/raw forms in the appropriate adapter or route handler.
+4. Recommended: wrap request handling with const end = beginRequest(req.method, req.path, req.ip) and call end(status) when the response finishes so in-flight and slow requests are visible.
+5. Add the package to package.json dependencies (not devDependencies if the agent must run in deployed environments) and document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional).
+Constraints:
+- Configuration comes from environment variables only. Never hard-code keys and never commit secrets.
+- Do not change application behaviour, existing routes or middleware order beyond mounting the agent.
+- The agent has no authentication by default; that is only acceptable on localhost. Document DEBUG_AGENT_API_KEY (required on the UI and every /agent/api/* route) and DEBUG_AGENT_ENABLED=false for any reachable environment and do not weaken either.
+- Leave DEBUG_AGENT_ALLOW_MUTATING_TOOLS off: troubleshooting stays read-only unless I opt in.
+Finish by running the project's build and tests, then report: the files you changed, the environment variables I must set (names only), and the chat UI URL.
+```
+
 ## Quick Start
 
 ### 1. Install
@@ -33,16 +56,25 @@ npm install @ggaiteam/node-debug-agent
 
 ```javascript
 const express = require('express');
-const { DebugAgent } = require('@ggaiteam/node-debug-agent');
+const { createExpressRouter } = require('@ggaiteam/node-debug-agent');
 
 const app = express();
 app.use(express.json());
 
-// One line to integrate
-app.use('/agent', DebugAgent.middleware());
+// One line to integrate. The router already carries the /agent prefix - do not mount it under a path.
+app.use(createExpressRouter());
 
 app.listen(3000);
 ```
+Other frameworks use the matching factory from the same package (none needs an extra path prefix):
+
+| Framework | Mount |
+|-----------|-------|
+| Fastify | `app.register(createFastifyPlugin())` |
+| Koa | `app.use(createKoaMiddleware())` |
+| Raw `http` | `const handler = createHttpHandler(); http.createServer((req, res) => handler(req, res).then(fallback))` |
+
+Each factory accepts an optional `AgentConfig`, for example `createExpressRouter({ enabled: false })`.
 
 ### 3. Configure LLM
 
@@ -378,11 +410,12 @@ connections".
 ## Custom Tools
 
 ```javascript
-const { DebugAgent } = require('@ggaiteam/node-debug-agent');
+const { debugTool } = require('@ggaiteam/node-debug-agent');
 
-DebugAgent.registerTool('check_redis', 'Check Redis connection', async () => {
-    return { connected: true };
-});
+// debugTool(name, description, params)(handler); debugMutatingTool for tools with side effects
+debugTool('check_redis', 'Check Redis connection', {})(
+    async () => ({ connected: true })
+);
 ```
 
 ## Configuration
