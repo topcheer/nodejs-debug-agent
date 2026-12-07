@@ -502,6 +502,12 @@ with a `disabled` error; calls with `POST`/`PUT`/`PATCH`/`DELETE` through the
 endpoint-testing tools are refused in the same way. Set
 `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true` to restore the previous behaviour.
 
+> **Upgrade note (0.9.2):** requiring the package no longer swallows uncaught
+errors. `get_recent_errors` still records them, but a process that would crash
+under Node's default behaviour crashes again (exit code 1) unless your application
+registers its own `uncaughtException` / `unhandledRejection` handler. SSE frames
+now end with the blank line the spec asks for, which some strict clients expect.
+
 ### Security in production
 
 By default the agent has **no authentication** and allows any origin — fine on a
