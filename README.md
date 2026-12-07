@@ -49,8 +49,13 @@ Finish by running the project's build and tests, then report: the files you chan
 ### 1. Install
 
 ```bash
-npm install @ggaiteam/node-debug-agent
+npm install @ggaiteam/node-debug-agent express
 ```
+
+The agent has no web-framework dependency: your application provides Express,
+Fastify or Koa, or uses `node:http` directly. In an empty project install the
+framework next to the agent (`express` above; `fastify` or `koa` for the
+examples below).
 
 ### 2. Integrate (Express)
 
@@ -66,13 +71,38 @@ app.use(createExpressRouter());
 
 app.listen(3000);
 ```
+
 Other frameworks use the matching factory from the same package (none needs an extra path prefix):
 
-| Framework | Mount |
-|-----------|-------|
-| Fastify | `app.register(createFastifyPlugin())` |
-| Koa | `app.use(createKoaMiddleware())` |
-| Raw `http` | `const handler = createHttpHandler(); http.createServer((req, res) => handler(req, res).then(fallback))` |
+```javascript
+// Fastify
+const fastify = require('fastify')();
+fastify.register(require('@ggaiteam/node-debug-agent').createFastifyPlugin()); // carries /agent itself
+fastify.listen({ port: 3000 });
+```
+
+```javascript
+// Koa
+const Koa = require('koa');
+const app = new Koa();
+app.use(require('@ggaiteam/node-debug-agent').createKoaMiddleware()); // reads the JSON body itself; a body parser is optional
+app.listen(3000);
+```
+
+```javascript
+// Raw node:http
+const http = require('node:http');
+const handler = require('@ggaiteam/node-debug-agent').createHttpHandler();
+// Resolves true when the agent answered, false when your application must respond.
+http.createServer((req, res) => {
+  handler(req, res).then((handled) => {
+    if (!handled) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('not found');
+    }
+  });
+}).listen(3000);
+```
 
 Each factory accepts an optional `AgentConfig`, for example `createExpressRouter({ enabled: false })`.
 

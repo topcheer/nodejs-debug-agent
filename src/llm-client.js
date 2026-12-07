@@ -174,7 +174,7 @@ class LLMClient {
               const delta = choice.delta || {};
 
               // Content → forward immediately
-              if (delta.content !== undefined && delta.content !== '') {
+              if (typeof delta.content === 'string' && delta.content !== '') {
                 handler.onContent(delta.content);
               }
 

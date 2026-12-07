@@ -269,7 +269,8 @@ function sendJsonRaw(res, status, payload, extraHeaders) {
 function createSseCallback(res, writeFn) {
   const write = writeFn || ((event, data) => {
     res.write(`event: ${event}\n`);
-    res.write(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n`);
+    // The blank line terminates the frame: parsers dispatch an event only when they see it.
+    res.write(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`);
   });
 
   return {
@@ -558,9 +559,10 @@ function createFastifyPlugin(config) {
       return null;
     };
 
-    fastify.get(cfg.basePath, async (req, reply) => {
-      return reply.type('html').send(render(cfg.basePath));
-    });
+    const sendPage = async (req, reply) => reply.type('text/html').send(render(cfg.basePath));
+    fastify.get(cfg.basePath, sendPage);
+    // Like the Express router, the UI answers with and without a trailing slash.
+    fastify.get(cfg.basePath + '/', sendPage);
 
     fastify.post(cfg.basePath + '/api/chat', async (req, reply) => {
       const view = viewFromIncoming(req.raw);
@@ -660,6 +662,23 @@ function createKoaMiddleware(config) {
       if (guard.exceedsDeclaredLength(view)) {
         reject(413, ERROR_TOO_LARGE);
         return;
+      }
+      // Koa does not parse request bodies. Use the parsed body when a body
+      // parser is mounted (koa-bodyparser); otherwise read the JSON body here so
+      // the one-line integration works without extra middleware. Same limits
+      // and error answers as the other mounts.
+      if (ctx.request.body === undefined) {
+        const read = await guard.readBody(ctx.req);
+        if (!read.ok) {
+          reject(read.tooLarge ? 413 : 400, read.tooLarge ? ERROR_TOO_LARGE : ERROR_INVALID_JSON);
+          return;
+        }
+        const parsed = guard.parseJson(read.body);
+        if (!parsed.ok) {
+          reject(parsed.status, parsed.body);
+          return;
+        }
+        ctx.request.body = parsed.value;
       }
       if (!guard.isValidParsedBody(ctx.request.body)) {
         reject(400, ERROR_INVALID_JSON);

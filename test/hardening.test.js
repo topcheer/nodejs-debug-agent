@@ -576,7 +576,10 @@ async function main() {
   });
 
   // ==================== Tool registry ====================
-  test('a throwing tool yields {error} instead of crashing the loop', async () => {
+  // Both are async: they must go through asyncTest. They used to be handed to
+  // the synchronous test(), which never awaited them, so a failure turned into
+  // an unhandled rejection that nobody saw.
+  await asyncTest('a throwing tool yields {error} instead of crashing the loop', async () => {
     const reg = new ToolRegistry();
     reg.register(new ToolDefinition('test_panic_tool', 'always panics', async () => { throw new Error('boom'); }));
     const res = await reg.execute('test_panic_tool', {});
@@ -586,7 +589,7 @@ async function main() {
     assert.deepStrictEqual(await sync.execute('test_sync_throw', {}), { error: 'sync boom' });
   });
 
-  test('unknown tool returns {error}', async () => {
+  await asyncTest('unknown tool returns {error}', async () => {
     const reg = new ToolRegistry();
     const res = await reg.execute('no_such_tool_exists', {});
     assert.ok(String(res.error).includes('Unknown tool'));

@@ -1,7 +1,7 @@
 'use strict';
 
 const { AgentConfig } = require('./config');
-const { registry, debugTool, debugMutatingTool, ToolParam,
+const { registry, debugTool, debugMutatingTool, ToolParam, ToolRegistry, ToolDefinition,
   setAllowMutatingTools, mutatingToolsAllowed, isSafeHttpMethod } = require('./tool-registry');
 const { LLMClient, StreamHandler } = require('./llm-client');
 const { DebugEngine } = require('./engine');
@@ -17,6 +17,11 @@ require('./inspectors');
 
 module.exports = {
   AgentConfig,
+  // Declared in index.d.ts since the beginning but never exported at runtime:
+  // `new ToolRegistry()` from a TypeScript project compiled and then failed with
+  // "ToolRegistry is not a constructor".
+  ToolRegistry,
+  ToolDefinition,
   debugTool,
   debugMutatingTool,
   ToolParam,

@@ -8,6 +8,9 @@ const MAX_ERRORS = 50;
 
 // Track whether process listeners are already installed
 let listenersInstalled = false;
+// The rejection that was just captured: the uncaught exception raised for it
+// must not be recorded a second time.
+let lastRejection = null;
 
 /**
  * Capture an error into the ring buffer.
@@ -35,18 +38,38 @@ function captureError(err, source, context = {}) {
 
 /**
  * Install process-level error listeners (idempotent).
+ *
+ * The agent records errors; it must not change how the host application fails.
+ * Requiring this package used to register `uncaughtException` and
+ * `unhandledRejection` handlers that only recorded the error, so a process
+ * stayed alive (exit code 0) where Node would have crashed (exit code 1).
+ * Now:
+ *   - uncaught exceptions are observed through `uncaughtExceptionMonitor`,
+ *     which cannot alter the outcome: Node still prints and exits, and a
+ *     handler the application registers keeps working;
+ *   - an unhandled rejection is handed back to Node as an uncaught exception
+ *     unless the application registered its own `unhandledRejection` listener.
  */
 function installProcessListeners() {
   if (listenersInstalled) return;
   listenersInstalled = true;
 
-  process.on('uncaughtException', (err) => {
-    captureError(err, 'uncaughtException');
+  process.on('uncaughtExceptionMonitor', (err) => {
+    if (err !== lastRejection) captureError(err, 'uncaughtException');
+    lastRejection = null;
   });
 
-  process.on('unhandledRejection', (err) => {
-    captureError(err, 'unhandledRejection');
-  });
+  process.on('unhandledRejection', onUnhandledRejection);
+}
+
+function onUnhandledRejection(err) {
+  captureError(err, 'unhandledRejection');
+  lastRejection = err;
+  const appListeners = process.listeners('unhandledRejection').filter((l) => l !== onUnhandledRejection);
+  if (appListeners.length > 0) return; // the application decides what happens
+  // No application listener: restore Node's default (the process crashes).
+  process.off('unhandledRejection', onUnhandledRejection);
+  throw err;
 }
 
 // Auto-install on module load
