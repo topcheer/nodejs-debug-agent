@@ -6,6 +6,11 @@ const { debugTool } = require('../tool-registry');
 const errorBuffer = [];
 const MAX_ERRORS = 50;
 
+// Cumulative count of captured errors, next to the ring buffer: unlike the
+// buffer (50 entries) it never forgets, so the flight recorder's error_rate
+// does not depend on the buffer's capacity. Exported live for tests.
+const errorTotals = { count: 0 };
+
 // Track whether process listeners are already installed
 let listenersInstalled = false;
 // The rejection that was just captured: the uncaught exception raised for it
@@ -30,6 +35,7 @@ function captureError(err, source, context = {}) {
   };
 
   errorBuffer.push(entry);
+  errorTotals.count++;
   // Ring buffer: remove oldest
   if (errorBuffer.length > MAX_ERRORS) {
     errorBuffer.shift();
@@ -235,4 +241,4 @@ function normalizeMessage(msg) {
     .replace(/\b\d+\b/g, 'N');
 }
 
-module.exports = { captureError, errorTrackingMiddleware, errorBuffer, MAX_ERRORS };
+module.exports = { captureError, errorTrackingMiddleware, errorBuffer, MAX_ERRORS, errorTotals };

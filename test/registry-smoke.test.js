@@ -111,12 +111,16 @@ const EXPECTED_ERROR_TOOLS = new Set([
   'get_mongoose_models', 'get_mongoose_connections', 'get_bull_queue_stats',
   'get_cache_keys', 'get_health_detail', 'evaluate_flag', 'test_endpoint', 'batch_test_endpoints',
   'compare_heap_snapshots', 'get_leak_candidates', 'compare_snapshots',
+  // Flight recorder: 'metric is required; one of: ...' for get_metric_history; both tools answer
+  // 'metric history is disabled: DEBUG_AGENT_METRICS_INTERVAL_SECONDS=0' when the env disables it.
+  'get_metric_history', 'get_metric_trends',
 ]);
 
-// Baseline before this round: 104 registered / 101 offered. Pin floors so a new
-// tool is covered automatically and an accidentally gated or removed one is noticed.
-const MIN_REGISTERED_TOOLS = 106;
-const MIN_OFFERED_TOOLS = 102;
+// Baseline before this round: 104 registered / 101 offered; +2 network tools (round 2),
+// +2 flight-recorder tools (round 3). Pin floors so a new tool is covered
+// automatically and an accidentally gated or removed one is noticed.
+const MIN_REGISTERED_TOOLS = 108;
+const MIN_OFFERED_TOOLS = 104;
 const MUTATING_BUILTINS = ['trigger_gc', 'set_log_level', 'clear_cache', 'register_health_check'];
 const PER_TOOL_TIMEOUT_MS = 10000;
 
@@ -124,7 +128,7 @@ async function main() {
   console.log('\n  Registry-path smoke test\n');
   setAllowMutatingTools(false);
 
-  await test('registry counts: >= 106 registered, >= 102 offered while mutating tools are off', () => {
+  await test('registry counts: >= 108 registered, >= 104 offered while mutating tools are off', () => {
     const registered = registry.names();
     const offered = registry.allSchemas().map((s) => s.function.name);
     assert.ok(registered.length >= MIN_REGISTERED_TOOLS, `registered tools = ${registered.length}, want >= ${MIN_REGISTERED_TOOLS}`);
@@ -213,6 +217,22 @@ async function main() {
     }
     assert.deepStrictEqual(registry.get('get_http_client_config').schema().function.parameters.properties, {});
     assert.ok('hostname' in registry.get('get_dns_info').schema().function.parameters.properties);
+  });
+
+  await test('the flight-recorder tools are offered, read-only and answer {} through the registry', async () => {
+    for (const name of ['get_metric_trends', 'get_metric_history']) {
+      const tool = registry.get(name);
+      assert.ok(tool, `${name} missing`);
+      assert.strictEqual(tool.mutating, false, `${name} must be read-only`);
+      assert.ok(registry.allSchemas().some((s) => s.function.name === name), `${name} is not offered`);
+    }
+    // The registry-path sweep above may have started the recorder lazily (environment interval).
+    const trends = await registry.execute('get_metric_trends', {});
+    assert.ok(Array.isArray(trends.trends), JSON.stringify(trends).slice(0, 200));
+    assert.ok(trends.error === undefined || String(trends.error).includes('DEBUG_AGENT_METRICS_INTERVAL_SECONDS=0'), JSON.stringify(trends.error));
+    const history = await registry.execute('get_metric_history', { metric: 'heap_used_bytes' });
+    // With the recorder disabled in the environment the tool answers with the plain error instead.
+    assert.ok(history.error !== undefined || (Array.isArray(history.points) && typeof history.available === 'boolean'), JSON.stringify(history).slice(0, 200));
   });
 
   // The sweep starts a CPU profiling session (start_cpu_profile auto-stops

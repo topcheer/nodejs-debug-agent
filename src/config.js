@@ -13,6 +13,9 @@
  *   - rateLimitPerMinute → POST /api/chat is limited per client IP (429).
  *   - allowMutatingTools=false → tools that change state (trigger_gc, set_log_level,
  *     clear_cache, non-GET/HEAD/OPTIONS endpoint tests) are hidden from the LLM and refused.
+ *   - metricsIntervalSeconds → cadence of the flight recorder behind get_metric_history /
+ *     get_metric_trends (default 10; 0 disables it; other values outside 1..3600 fall back
+ *     to the default).
  */
 
 function envInt(key, defaultVal) {
@@ -90,6 +93,10 @@ class AgentConfig {
     // HTTP in endpoint testing). Off by default: they are hidden from the LLM
     // tool list and refused with a `disabled` error until explicitly enabled.
     this.allowMutatingTools = boolOpt(opts, 'allowMutatingTools', 'DEBUG_AGENT_ALLOW_MUTATING_TOOLS', false);
+
+    // Flight recorder: seconds between metric samples (720 kept). 0 disables the
+    // recorder; anything else outside 1..3600 falls back to the default.
+    this.metricsIntervalSeconds = intOpt(opts, 'metricsIntervalSeconds', 'DEBUG_AGENT_METRICS_INTERVAL_SECONDS', 10);
 
     const llm = opts.llm || {};
     this.llm = {

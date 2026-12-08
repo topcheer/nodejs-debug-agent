@@ -23,6 +23,7 @@ const { registry, setAllowMutatingTools } = require('./tool-registry');
 const { ChatSession } = require('./chat-session');
 const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor } = require('./context-compressor');
+const { startMetricSampler } = require('./inspectors/metric-history');
 
 // The unauthenticated warning is emitted once per process, never per engine.
 // The built-in logging inspector wraps console.error on load, so this must
@@ -43,6 +44,12 @@ class DebugEngine {
     this.llm = new LLMClient(config.llm);
     this.tools = registry;
     this.sessions = new Map();
+
+    // Flight recorder: sampling begins when the agent is mounted (every mount
+    // goes through the one shared engine; the first sample is taken at once and
+    // the first start wins, so a later engine changes nothing). It only
+    // observes and its timer is unref'd, so it never holds the process open.
+    startMetricSampler(config.metricsIntervalSeconds);
 
     // Mutating tools are off unless the config opts in. Applied before the
     // system prompt is built so disabled tools never appear in it either.

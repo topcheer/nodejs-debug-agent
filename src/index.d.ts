@@ -35,6 +35,8 @@ export interface AgentConfigOptions {
   rateLimitPerMinute?: number;
   /** Enable tools that change state (trigger_gc, set_log_level, clear_cache, register_health_check, non-safe endpoint tests). Default false. */
   allowMutatingTools?: boolean;
+  /** Seconds between flight-recorder samples (720 kept); 0 disables, otherwise clamped to 1..3600 (default 10). */
+  metricsIntervalSeconds?: number;
   llm?: Partial<LLMConfig>;
 }
 
@@ -49,6 +51,8 @@ export class AgentConfig {
   maxBodyBytes: number;
   rateLimitPerMinute: number;
   allowMutatingTools: boolean;
+  /** Raw configured cadence; the recorder normalizes it (0 = disabled). */
+  metricsIntervalSeconds: number;
   llm: LLMConfig;
   constructor(opts?: AgentConfigOptions);
   static fromEnv(): AgentConfig;

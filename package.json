@@ -6,7 +6,7 @@
   "types": "src/index.d.ts",
   "scripts": {
     "start": "node demo/app.js",
-    "test": "node test/test.js && node test/hardening.test.js && node test/mutating-tools.test.js && node test/resources.test.js && node test/network.test.js && node test/registry-smoke.test.js && node test/quickstart.test.js",
+    "test": "node test/test.js && node test/hardening.test.js && node test/mutating-tools.test.js && node test/resources.test.js && node test/network.test.js && node test/registry-smoke.test.js && node test/metric-history.test.js && node test/quickstart.test.js",
     "prepublishOnly": "node -e \"require('./src/index.js')\""
   },
   "license": "MIT",

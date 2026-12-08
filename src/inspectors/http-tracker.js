@@ -6,12 +6,25 @@ const { debugTool } = require('../tool-registry');
 const MAX_REQUESTS = 500;
 const buffer = [];
 
+// Cumulative totals behind the flight recorder (get_metric_history /
+// get_metric_trends): rates must not depend on the ring buffer's capacity, so
+// every recorded request is counted here as well. Exported live, like
+// activeRequests, so tests can isolate state.
+const httpTotals = { count: 0, durationMs: 0, status5xx: 0, status4xx: 0 };
+
 /**
  * Record an HTTP request. Call this from your middleware.
  */
 function recordRequest(method, path, status, durationMs, client = '') {
   buffer.push({ timestamp: Date.now(), method, path, status, duration_ms: Math.round(durationMs * 100) / 100, client });
   if (buffer.length > MAX_REQUESTS) buffer.shift();
+
+  httpTotals.count++;
+  const ms = Number(durationMs);
+  if (Number.isFinite(ms)) httpTotals.durationMs += ms;
+  const code = Number(status);
+  if (code >= 500) httpTotals.status5xx++;
+  else if (code >= 400 && code < 500) httpTotals.status4xx++;
 }
 
 function getAll() {
@@ -160,4 +173,4 @@ debugTool('get_request_stats', 'Get HTTP request statistics: count, P50/P95/P99 
   }
 );
 
-module.exports = { recordRequest, beginRequest, getAll, activeRequests };
+module.exports = { recordRequest, beginRequest, getAll, activeRequests, httpTotals };

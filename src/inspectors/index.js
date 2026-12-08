@@ -42,3 +42,4 @@ require('./snapshot');
 require('./service-registry');
 require('./resources');
 require('./http-client-config');
+require('./metric-history');

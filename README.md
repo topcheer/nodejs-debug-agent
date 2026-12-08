@@ -1,12 +1,12 @@
 # Node.js Debug Agent
 
 [![@ggaiteam/node-debug-agent](https://img.shields.io/npm/v/@ggaiteam/node-debug-agent.svg)](https://www.npmjs.com/package/@ggaiteam/node-debug-agent)
-![Tools](https://img.shields.io/badge/tools-106-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-41-green)
+![Tools](https://img.shields.io/badge/tools-108-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-42-green)
 ![Node](https://img.shields.io/badge/Node.js-18%2B-339933)
 ![npm](https://img.shields.io/badge/npm-latest-CB3837)
 
-An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, and more — **106 diagnostic tools across 41 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, metric history and trends, and more — **108 diagnostic tools across 42 inspectors**.
 
 ## Version Support
 
@@ -34,8 +34,8 @@ Steps:
 1. Detect the framework and entry point: Express, Fastify, Koa, NestJS, raw http, or Next.js.
 2. Install the latest release: npm install @ggaiteam/node-debug-agent
 3. Mount the agent. The router already carries the /agent prefix, so do not add it again: Express app.use(createExpressRouter()); Fastify app.register(createFastifyPlugin()); Koa app.use(createKoaMiddleware()); raw http: const handler = createHttpHandler(), then http.createServer((req, res) => handler(req, res).then(handled => { if (!handled) /* serve the app normally */ })). For NestJS or Next.js use the Express/raw forms in the appropriate adapter or route handler.
-4. Recommended: wrap request handling with const end = beginRequest(req.method, req.path, req.ip) and call end(status) when the response finishes so in-flight and slow requests are visible.
-5. Add the package to package.json dependencies (not devDependencies if the agent must run in deployed environments) and document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional).
+4. Recommended: wrap request handling with const end = beginRequest(req.method, req.path, req.ip) and call end(status) when the response finishes so in-flight and slow requests are visible; recorded requests also feed the flight recorder's request_rate / request_latency_ms trends.
+5. Add the package to package.json dependencies (not devDependencies if the agent must run in deployed environments) and document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional), DEBUG_AGENT_METRICS_INTERVAL_SECONDS (optional, default 10; 0 disables the metric history recorder).
 Constraints:
 - Configuration comes from environment variables only. Never hard-code keys and never commit secrets.
 - Do not change application behaviour, existing routes or middleware order beyond mounting the agent.
@@ -128,10 +128,11 @@ http://localhost:3000/agent
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **106 diagnostic tools** across **41 inspectors** (102 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **108 diagnostic tools** across **42 inspectors** (104 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **Metric history and trends** — a flight recorder samples the process every 10 s (2 h kept) so the agent can answer "is it growing?"
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (106)
+## Inspectors & Tools (108)
 
 ### Runtime Inspector
 | Tool | Description |
@@ -295,6 +296,47 @@ network I/O) and `get_dns_info` performs a DNS lookup only (no connection).
 |------|-------------|
 | `get_registered_metrics` | List registered Prometheus metrics from prom-client |
 | `get_metric_value` | Get the value of a specific registered Prometheus metric by name |
+
+### Metric History Inspector (flight recorder)
+
+The agent samples its own process every `DEBUG_AGENT_METRICS_INTERVAL_SECONDS`
+(default 10 s) and keeps the last 720 samples (2 hours at the default;
+`retention_minutes = interval * 720 / 60`), so the model can answer "is it
+growing", "when did it start" and "is it getting worse" instead of only "how is
+it right now". Sampling starts with the mount and takes its first sample at
+once. It only observes: one unref'd timer (it never keeps the process alive), a
+fixed-size buffer, no child process on a timer, and a failed sample is dropped.
+
+| Tool | Description |
+|------|-------------|
+| `get_metric_trends` | Trends of every sampled metric over a window (default 10 min): current, min, max, average, change percent and `rising` / `falling` / `flat` (10% threshold), most changed first. Start here |
+| `get_metric_history` | Time series of one metric over a window (`metric`, `last_minutes`, `max_points`): points oldest first, averaged into at most 300 buckets, with a summary and trend |
+
+| Metric | Kind | Meaning on Node.js |
+|--------|------|-------------------|
+| `rss_bytes`, `heap_used_bytes` | gauge | `process.memoryUsage()`: resident set size and bytes of allocated heap objects |
+| `cpu_percent` | per interval | CPU time (`process.cpuUsage()`, user+system) as a percent of one core; 100 = one full core, can exceed 100 |
+| `thread_count`, `open_fds` | gauge | OS threads (`/proc/self/task` on Linux; `null` elsewhere) and open file descriptors (`/proc/self/fd` on Linux, `/dev/fd` on macOS; `null` on Windows) - read through the filesystem, never with a child process |
+| `active_requests` | gauge | Requests in flight (only those wrapped with `beginRequest`) |
+| `request_rate`, `request_latency_ms` | per interval | Requests recorded by the tracker (`recordRequest` / `beginRequest`) per second, and their average duration (`null` when none completed) |
+| `response_4xx_rate`, `response_5xx_rate`, `error_rate` | per interval | 4xx / 5xx responses and errors captured by the error recorder (uncaught exceptions, unhandled rejections, `captureError`) per second |
+| `gc_pause_ms`, `gc_count` | per interval / gauge | GC pause time in the interval and GC cycles completed since mount, from a `PerformanceObserver` on `gc` entries (`gc_pause_ms` is `null` on a runtime whose entries carry no `duration`) |
+| `event_loop_lag_ms`, `active_handles` | gauge | Worst event-loop delay since the previous sample (timer lateness, `perf_hooks.monitorEventLoopDelay`) and active libuv handles |
+
+A metric the platform cannot provide is reported as `null` and listed under
+`unavailable_metrics`. The trend compares the mean of the first third of the
+window with the mean of the last third (with fewer than three values, the first
+and the last value): `rising` or `falling` once they differ by 10% or more,
+`flat` otherwise, `unknown` without a value; a metric rising from zero is
+`rising` with `change_percent: null` and the note "was zero at the start of the
+window". Both tools add the same notes: fewer than three samples in the window
+(`only N sample(s) in the window: trends become meaningful after a few
+minutes`), a history younger than two minutes (`history covers only N s since
+the agent was mounted: start-up effects can dominate trends`), and - history
+only - a window without a value (`no value in the window: <description>`).
+`DEBUG_AGENT_METRICS_INTERVAL_SECONDS=0` turns the recorder off (both tools then
+answer with an error naming the variable); any other value outside 1..3600
+falls back to 10.
 
 ### Sockets Inspector
 | Tool | Description |
@@ -468,6 +510,7 @@ debugTool('check_redis', 'Check Redis connection', {})(
 | `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond) |
 | `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `register_health_check`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target with an absolute URL (exact host match, case-insensitive). Loopback is always allowed |
+| `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples (720 kept = 2 h at the default); `0` disables `get_metric_trends` / `get_metric_history`, any other value outside 1..3600 falls back to 10 |
 
 The same settings can be passed programmatically (`camelCase`) to any of the
 integration entry points — the key is never serialized with the config object:
