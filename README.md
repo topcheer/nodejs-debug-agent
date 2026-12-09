@@ -35,12 +35,13 @@ Steps:
 2. Install the latest release: npm install @ggaiteam/node-debug-agent
 3. Mount the agent. The router already carries the /agent prefix, so do not add it again: Express app.use(createExpressRouter()); Fastify app.register(createFastifyPlugin()); Koa app.use(createKoaMiddleware()); raw http: const handler = createHttpHandler(), then http.createServer((req, res) => handler(req, res).then(handled => { if (!handled) /* serve the app normally */ })). For NestJS or Next.js use the Express/raw forms in the appropriate adapter or route handler.
 4. Recommended: wrap request handling with const end = beginRequest(req.method, req.path, req.ip) and call end(status) when the response finishes so in-flight and slow requests are visible; recorded requests also feed the flight recorder's request_rate / request_latency_ms trends.
-5. Add the package to package.json dependencies (not devDependencies if the agent must run in deployed environments) and document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional), DEBUG_AGENT_METRICS_INTERVAL_SECONDS (optional, default 10; 0 disables the metric history recorder).
+5. Add the package to package.json dependencies (not devDependencies if the agent must run in deployed environments) and document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional), DEBUG_AGENT_METRICS_INTERVAL_SECONDS (optional, default 10; 0 disables the metric history recorder), DEBUG_AGENT_RUNTIME_TOGGLE and DEBUG_AGENT_ENABLED_FILE (optional, the runtime on/off switch - only if I ask for it).
 Constraints:
 - Configuration comes from environment variables only. Never hard-code keys and never commit secrets.
 - Do not change application behaviour, existing routes or middleware order beyond mounting the agent.
 - The agent has no authentication by default; that is only acceptable on localhost. Document DEBUG_AGENT_API_KEY (required on the UI and every /agent/api/* route) and DEBUG_AGENT_ENABLED=false for any reachable environment and do not weaken either.
 - Leave DEBUG_AGENT_ALLOW_MUTATING_TOOLS off: troubleshooting stays read-only unless I opt in.
+- Leave the runtime switch alone unless I ask for it: DEBUG_AGENT_RUNTIME_TOGGLE opts into the switch (setEnabled(false) from the application, or a switch file at DEBUG_AGENT_ENABLED_FILE). The switch has no HTTP endpoint - do not add one.
 Finish by running the project's build and tests, then report: the files you changed, the environment variables I must set (names only), and the chat UI URL.
 ```
 
