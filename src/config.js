@@ -4,7 +4,12 @@
  * AgentConfig holds all configuration for the debug agent.
  *
  * Production hardening (all optional, env-driven):
- *   - enabled=false → no agent routes are mounted (every endpoint 404s).
+ *   - enabled=false → no agent routes are mounted (every endpoint 404s). Read once,
+ *     at start-up: a hard-off that no runtime switch can undo.
+ *   - runtimeToggle → opts into the runtime switch: setEnabled() and a switch
+ *     file (enabledFile, polled once a second) can close the agent's gate while
+ *     the process runs; closed = every endpoint 404s (before CORS and auth) and
+ *     the flight recorder pauses. Without the opt-in setEnabled() is a no-op.
  *   - apiKey set    → the UI and all /api/* require the key.
  *   - corsOrigin    → Access-Control-Allow-Origin; "*" + apiKey = same-origin only.
  *   - maxSessions / sessionTtlSeconds → bound the in-memory session table.
@@ -59,6 +64,11 @@ class AgentConfig {
       this.enabled = envBool('DEBUG_AGENT_ENABLED', true);
     }
     this.basePath = opts.basePath || process.env.DEBUG_AGENT_BASE_PATH || '/agent';
+
+    // Runtime switch (opt-in). The switch file decides the initial state too;
+    // an empty path means no file is polled.
+    this.runtimeToggle = boolOpt(opts, 'runtimeToggle', 'DEBUG_AGENT_RUNTIME_TOGGLE', false);
+    this.enabledFile = opts.enabledFile || process.env.DEBUG_AGENT_ENABLED_FILE || '';
 
     // API key is stored as a non-enumerable property so it never leaks through
     // JSON.stringify / spread / console.log of the config object.

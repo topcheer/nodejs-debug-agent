@@ -18,6 +18,10 @@ export interface LLMConfig {
 
 export interface AgentConfigOptions {
   enabled?: boolean;
+  /** Opt into the runtime switch (DEBUG_AGENT_RUNTIME_TOGGLE; default false). Without it setEnabled() is a no-op that returns false. */
+  runtimeToggle?: boolean;
+  /** Switch file polled once a second (DEBUG_AGENT_ENABLED_FILE): true/false, 1/0, yes/no, on/off, enabled/disabled; decides the initial state. */
+  enabledFile?: string;
   basePath?: string;
   /** Required on the UI and all /api/* when non-empty (never serialized). */
   apiKey?: string;
@@ -42,6 +46,8 @@ export interface AgentConfigOptions {
 
 export class AgentConfig {
   enabled: boolean;
+  runtimeToggle: boolean;
+  enabledFile: string;
   basePath: string;
   readonly apiKey: string;
   corsOrigin: string;
@@ -229,6 +235,18 @@ export function createExpressRouter(config?: AgentConfigOptions): any;
 export function createFastifyPlugin(config?: AgentConfigOptions): any;
 export function createHttpHandler(config?: AgentConfigOptions): (req: any, res: any) => Promise<boolean>;
 export function createKoaMiddleware(config?: AgentConfigOptions): any;
+
+// ==================== Runtime Switch ====================
+
+/**
+ * Close or open the agent while the process runs. Returns true when the state
+ * was applied, false when the switch is inert (no runtimeToggle opt-in) or the
+ * agent is hard-off (enabled=false). The result sticks until the switch file's
+ * content changes. Needs AgentConfigOptions.runtimeToggle.
+ */
+export function setEnabled(enabled: boolean): boolean;
+/** Whether the agent currently serves requests and samples. */
+export function isEnabled(): boolean;
 export function getEngine(config?: AgentConfigOptions): DebugEngine;
 
 // ==================== Inspector Registration APIs ====================

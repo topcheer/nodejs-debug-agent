@@ -19,6 +19,9 @@
  * Hardening, all controlled through AgentConfig (see config.js) and enforced
  * identically by every adapter through the shared RequestGuard below:
  *   - enabled=false → routes are not mounted (every endpoint 404s).
+ *   - runtimeToggle → the gate can be closed while the process runs (setEnabled
+ *     or the switch file); closed = every agent route answers 404 through the
+ *     host's not-found handling, before CORS and auth.
  *   - apiKey set    → UI and /api/* require the key (Bearer / X-API-Key /
  *     ?api_key=); otherwise 401. With a key set, CORS is same-origin only
  *     unless corsOrigin is configured explicitly.
@@ -31,6 +34,7 @@ const net = require('net');
 const { AgentConfig } = require('./config');
 const { DebugEngine } = require('./engine');
 const { render } = require('./web/chat-page');
+const { allows: runtimeSwitchAllows, configureRuntimeSwitch } = require('./runtime-switch');
 
 // Shared engine instance (lazy init)
 let _engine = null;
@@ -316,6 +320,7 @@ function createExpressRouter(config) {
   const router = express.Router();
   const cfg = new AgentConfig(config || {});
   if (!cfg.enabled) return router; // routes not mounted → host answers 404
+  configureRuntimeSwitch(cfg);
 
   const basePath = cfg.basePath;
   const engine = getEngine(cfg);
@@ -323,6 +328,9 @@ function createExpressRouter(config) {
 
   // CORS + preflight (no auth) + auth guard for every agent route.
   router.use(basePath, (req, res, next) => {
+    // The runtime gate comes first: a closed agent leaves the router here, so
+    // the host's own not-found handling answers (no CORS, no auth challenge).
+    if (!runtimeSwitchAllows()) return next('router');
     const view = requestView(req.method, req.originalUrl || req.url, req.headers, req.socket.remoteAddress);
     const cors = guard.corsHeaders();
     for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
@@ -424,6 +432,7 @@ function createHttpHandler(config) {
   if (!cfg.enabled) {
     return async () => false; // routes not mounted → host answers 404
   }
+  configureRuntimeSwitch(cfg);
   const engine = getEngine(cfg);
   const guard = new RequestGuard(cfg);
   const base = cfg.basePath;
@@ -432,6 +441,10 @@ function createHttpHandler(config) {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const path = url.pathname;
     const view = requestView(req.method, req.url, req.headers, req.socket && req.socket.remoteAddress);
+
+    // The runtime gate comes first: a closed agent reports "not handled" so the
+    // host answers its own 404 (no CORS, no auth challenge, nothing consumed).
+    if (!runtimeSwitchAllows()) return false;
 
     // Every agent route: CORS, preflight without auth, then auth.
     if (!isUnderBase(view, base)) return false;
@@ -532,12 +545,16 @@ function createFastifyPlugin(config) {
   if (!cfg.enabled) {
     return async function () {}; // routes not mounted
   }
+  configureRuntimeSwitch(cfg);
   const engine = getEngine(cfg);
 
   return async function (fastify, opts) {
     fastify.addHook('onRequest', async (req, reply) => {
       const view = viewFromIncoming(req.raw);
       if (!isUnderBase(view, cfg.basePath)) return;
+      // The runtime gate comes first: a closed agent hands the request to the
+      // host's not-found handling (no CORS, no auth challenge).
+      if (!runtimeSwitchAllows()) return reply.callNotFound();
       const cors = guard.corsHeaders();
       for (const [k, v] of Object.entries(cors)) reply.header(k, v);
       if (guard.isPreflight(view)) {
@@ -612,13 +629,16 @@ function createKoaMiddleware(config) {
   if (!cfg.enabled) {
     return async function (ctx, next) { await next(); }; // routes not mounted
   }
+  configureRuntimeSwitch(cfg);
   const engine = getEngine(cfg);
   const base = cfg.basePath;
 
   return async function (ctx, next) {
     const view = requestView(ctx.method, ctx.url, ctx.headers, ctx.req.socket && ctx.req.socket.remoteAddress);
 
-    if (!isUnderBase(view, base)) {
+    // The runtime gate comes first: a closed agent passes the request on so the
+    // host's own not-found handling answers (no CORS, no auth challenge).
+    if (!runtimeSwitchAllows() || !isUnderBase(view, base)) {
       await next();
       return;
     }

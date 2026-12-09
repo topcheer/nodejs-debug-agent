@@ -12,12 +12,17 @@
  */
 
 const assert = require('assert');
+const fs = require('fs');
 const http = require('http');
+const os = require('os');
+const path = require('path');
 const {
   AgentConfig, DebugEngine, ChatSession, ToolDefinition, ToolRegistry,
-  createHttpHandler, createExpressRouter,
+  createHttpHandler, createExpressRouter, setEnabled, isEnabled,
 } = require('../src');
 const { RequestGuard, RateLimiter, clientIP } = require('../src/middleware');
+const runtimeSwitch = require('../src/runtime-switch');
+const recorder = require('../src/inspectors/metric-history');
 const { render } = require('../src/web/chat-page');
 
 let passed = 0;
@@ -668,6 +673,398 @@ async function main() {
       assert.deepStrictEqual(JSON.parse(res.body), { error: 'invalid JSON body' });
     });
   });
+
+  // ==================== Runtime switch ====================
+  // Mirrors go-debug-agent's runtime_switch_test.go. The switch is process-wide:
+  // every test starts from resetForTest(false) and ends there again.
+
+  // The endpoints that must all disappear when the gate closes, with the status
+  // each answers while the agent is open (hardeningConfig: no LLM is reached).
+  const agentPaths = [
+    { method: 'GET', path: '/agent', open: 200 },
+    { method: 'GET', path: '/agent/', open: 200 },
+    { method: 'GET', path: '/agent/api/health', open: 200 },
+    { method: 'GET', path: '/agent/api/tools', open: 200 },
+    { method: 'POST', path: '/agent/api/chat', body: '', open: 400 }, // empty body is rejected before the LLM is used
+    { method: 'GET', path: '/agent/api/chat', open: 405 },
+    { method: 'OPTIONS', path: '/agent/api/chat', open: 204 },
+    { method: 'POST', path: '/agent/api/clear', body: '{}', headers: { 'Content-Type': 'application/json' }, open: 200 },
+  ];
+  const health = agentPaths[2];
+
+  async function expectStatus(srv, p, want) {
+    const res = await request(srv, { method: p.method, path: p.path, body: p.body, headers: p.headers });
+    assert.strictEqual(res.status, want, `${p.method} ${p.path} = ${res.status}, want ${want}`);
+    return res;
+  }
+
+  // Opts in, hands a hardening config to fn, and leaves the switch inert again.
+  async function withSwitch(mut, fn) {
+    runtimeSwitch.resetForTest(false);
+    try {
+      return await fn(hardeningConfig((c) => {
+        c.runtimeToggle = true;
+        if (mut) mut(c);
+      }));
+    } finally {
+      runtimeSwitch.resetForTest(false);
+    }
+  }
+
+  // The switch logs each state change; keep those lines out of the test output.
+  async function quietly(fn) {
+    const original = console.error;
+    console.error = () => {};
+    try {
+      return await fn();
+    } finally {
+      console.error = original;
+    }
+  }
+
+  function tempSwitchFile() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-debug-agent-switch-'));
+    return { dir, file: path.join(dir, 'enabled'), remove: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  }
+
+  test('AgentConfig: runtimeToggle is off by default and read from the environment', () => {
+    const env = { DEBUG_AGENT_RUNTIME_TOGGLE: '1', DEBUG_AGENT_ENABLED_FILE: '/etc/myapp/debug-agent.enabled' };
+    const saved = {};
+    for (const k of Object.keys(env)) {
+      saved[k] = process.env[k];
+      delete process.env[k];
+    }
+    try {
+      const cfg = new AgentConfig();
+      assert.strictEqual(cfg.runtimeToggle, false);
+      assert.strictEqual(cfg.enabledFile, '');
+      for (const k of Object.keys(env)) process.env[k] = env[k];
+      const fromEnv = AgentConfig.fromEnv();
+      assert.strictEqual(fromEnv.runtimeToggle, true);
+      assert.strictEqual(fromEnv.enabledFile, '/etc/myapp/debug-agent.enabled');
+      const opts = new AgentConfig({ runtimeToggle: false, enabledFile: '/opt/enabled' });
+      assert.strictEqual(opts.runtimeToggle, false, 'explicit option wins over env');
+      assert.strictEqual(opts.enabledFile, '/opt/enabled');
+    } finally {
+      for (const k of Object.keys(env)) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  });
+
+  await asyncTest('runtime switch: without the opt-in setEnabled reports no effect and every endpoint answers as before', async () => {
+    await quietly(async () => {
+      runtimeSwitch.resetForTest(false);
+      try {
+        await withServer(hardeningConfig(), async (srv) => {
+          assert.strictEqual(setEnabled(false), false, 'setEnabled reported an effect without runtimeToggle');
+          assert.strictEqual(isEnabled(), true, 'agent switched off without the runtimeToggle opt-in');
+          for (const p of agentPaths) await expectStatus(srv, p, p.open);
+        });
+      } finally {
+        runtimeSwitch.resetForTest(false);
+      }
+    });
+  });
+
+  await asyncTest('runtime switch: setEnabled closes and opens every endpoint; a closed agent answers 404 where an open one answers 401', async () => {
+    await quietly(async () => {
+      // An API key is configured: open answers 401 without it, closed must answer 404.
+      await withSwitch((c) => (c.apiKey = 'secret'), async (cfg) => {
+        await withServer(cfg, async (srv) => {
+          assert.strictEqual(isEnabled(), true);
+          await expectStatus(srv, health, 401);
+
+          assert.strictEqual(setEnabled(false), true, 'setEnabled(false) had no effect with runtimeToggle');
+          assert.strictEqual(isEnabled(), false, 'isEnabled() true after setEnabled(false)');
+          for (const p of agentPaths) {
+            const res = await expectStatus(srv, p, 404);
+            for (const h of Object.keys(res.headers)) {
+              assert.ok(!h.startsWith('access-control-'), `${p.method} ${p.path}: CORS header ${h} on a closed agent`);
+            }
+            assert.ok(!res.body.includes('unauthorized'), `${p.method} ${p.path}: auth challenge on a closed agent`);
+          }
+
+          assert.strictEqual(setEnabled(true), true, 'setEnabled(true) had no effect');
+          // An open agent with a key answers 401; only the preflight stays free of auth (204).
+          for (const p of agentPaths) await expectStatus(srv, p, p.open === 204 ? 204 : 401);
+          // Back to the previous statuses with the key.
+          for (const p of agentPaths) {
+            const res = await request(srv, { method: p.method, path: p.path, body: p.body, headers: { 'X-API-Key': 'secret', ...(p.headers || {}) } });
+            assert.strictEqual(res.status, p.open, `${p.method} ${p.path} with the key after reopening = ${res.status}, want ${p.open}`);
+          }
+        });
+      });
+    });
+  });
+
+  await asyncTest('runtime switch: a hard-off agent (enabled=false) stays off although the file says true', async () => {
+    await quietly(async () => {
+      const tmp = tempSwitchFile();
+      try {
+        fs.writeFileSync(tmp.file, 'true\n');
+        await withSwitch((c) => {
+          c.enabled = false;
+          c.enabledFile = tmp.file;
+        }, async (cfg) => {
+          await withServer(cfg, async (srv) => {
+            for (const p of agentPaths) await expectStatus(srv, p, 404);
+            assert.strictEqual(setEnabled(true), false, 'a hard-off agent could be switched on from inside the process');
+            for (const p of agentPaths) await expectStatus(srv, p, 404);
+          });
+        });
+      } finally {
+        tmp.remove();
+      }
+    });
+  });
+
+  await asyncTest('runtime switch: the switch file is the source of truth (initial state, changes, bad content)', async () => {
+    await quietly(async () => {
+      const tmp = tempSwitchFile();
+      const write = (content) => fs.writeFileSync(tmp.file, content);
+      try {
+        // The file decides the initial state: the agent starts closed.
+        write('false\n');
+        await withSwitch((c) => (c.enabledFile = tmp.file), async (cfg) => {
+          await withServer(cfg, async (srv) => {
+            assert.strictEqual(isEnabled(), false, 'agent started open although the switch file said false');
+            await expectStatus(srv, health, 404);
+
+            // A changed file opens it again.
+            write('on');
+            runtimeSwitch.pollSwitchFile();
+            assert.strictEqual(isEnabled(), true, 'switch file "on" did not open the gate');
+            await expectStatus(srv, health, 200);
+
+            // A programmatic change sticks while the file content stays the same.
+            setEnabled(false);
+            runtimeSwitch.pollSwitchFile();
+            assert.strictEqual(isEnabled(), false, 'an unchanged switch file overrode setEnabled(false)');
+            await expectStatus(srv, health, 404);
+
+            // Empty and unparsable files keep the last state (and its content).
+            for (const content of ['', 'maybe', '  ', 'enabled maybe']) {
+              write(content);
+              runtimeSwitch.pollSwitchFile();
+              assert.strictEqual(isEnabled(), false, `switch file ${JSON.stringify(content)} (state was closed) opened the gate`);
+            }
+            // A removed file keeps the last state.
+            fs.rmSync(tmp.file);
+            runtimeSwitch.pollSwitchFile();
+            assert.strictEqual(isEnabled(), false, 'a removed switch file opened the gate');
+
+            // Every spelling is accepted, trimmed and case-insensitive.
+            for (const [content, want] of [['  TRUE \n', true], ['No', false], ['1', true], ['0', false], ['Disabled', false], ['YES', true]]) {
+              write(content);
+              runtimeSwitch.pollSwitchFile();
+              assert.strictEqual(isEnabled(), want, `switch file ${JSON.stringify(content)}: isEnabled = ${isEnabled()}, want ${want}`);
+            }
+            await expectStatus(srv, health, 200);
+          });
+        });
+      } finally {
+        tmp.remove();
+      }
+    });
+  });
+
+  await asyncTest('runtime switch: no file at start-up means open; the poller notices a change within ~3 s', async () => {
+    await quietly(async () => {
+      const tmp = tempSwitchFile();
+      try {
+        // The operator asked for a toggle, not for "off": no file yet means open.
+        await withSwitch((c) => (c.enabledFile = tmp.file), async (cfg) => {
+          const srv = await startServer(cfg);
+          try {
+            assert.strictEqual(isEnabled(), true, 'agent started closed with a switch file that does not exist yet');
+            await expectStatus(srv, health, 200);
+
+            const waitFor = async (pred, what) => {
+              const deadline = Date.now() + 3000;
+              while (!pred()) {
+                if (Date.now() > deadline) assert.fail(`the poller did not notice ${what} within 3 s`);
+                await new Promise((r) => setTimeout(r, 20));
+              }
+            };
+            fs.writeFileSync(tmp.file, 'off\n');
+            await waitFor(() => !isEnabled(), 'the switch file turning the agent off');
+            await expectStatus(srv, health, 404);
+
+            fs.writeFileSync(tmp.file, 'yes\n');
+            await waitFor(() => isEnabled(), 'the switch file turning the agent back on');
+            await expectStatus(srv, health, 200);
+          } finally {
+            await srv.close();
+          }
+        });
+      } finally {
+        tmp.remove();
+      }
+    });
+  });
+
+  test('runtime switch: the flight recorder takes no sample while closed and resumes when open', () => {
+    const original = console.error;
+    console.error = () => {};
+    const tmp = tempSwitchFile();
+    runtimeSwitch.resetForTest(false);
+    let calls = 0;
+    try {
+      recorder.markNotStarted();
+      recorder.setCollector(() => {
+        calls++;
+        return { ts: calls };
+      });
+
+      // Mounted while the file says false: the recorder's "first sample at start" is skipped.
+      // The engine is shared per process (already created by the tests above),
+      // so replay what a mount does, in its order: configure, then the engine.
+      fs.writeFileSync(tmp.file, 'false\n');
+      const cfg = hardeningConfig((c) => {
+        c.runtimeToggle = true;
+        c.enabledFile = tmp.file;
+      });
+      runtimeSwitch.configureRuntimeSwitch(cfg);
+      new DebugEngine(cfg);
+      assert.strictEqual(isEnabled(), false, 'agent started open although the switch file said false');
+      assert.strictEqual(recorder.samplerStarted(), true, 'the recorder was not started');
+      recorder.sampleMetrics();
+      recorder.sampleMetrics();
+      assert.strictEqual(calls, 0, `the collector ran ${calls} time(s) while the switch was closed`);
+      assert.strictEqual(recorder.historySnapshot().samples.length, 0, 'a sample was recorded while the switch was closed');
+
+      assert.strictEqual(setEnabled(true), true);
+      recorder.sampleMetrics();
+      assert.strictEqual(calls, 1, `the collector ran ${calls} time(s) after the switch reopened, want 1`);
+
+      // Pausing keeps the retained history for when the gate reopens.
+      setEnabled(false);
+      recorder.sampleMetrics();
+      assert.strictEqual(recorder.historySnapshot().samples.length, 1, 'the retained history changed while closed');
+      setEnabled(true);
+      recorder.sampleMetrics();
+      assert.strictEqual(recorder.historySnapshot().samples.length, 2, 'sampling did not resume after the switch reopened');
+    } finally {
+      recorder.setCollector(recorder.collectMetricSample);
+      runtimeSwitch.resetForTest(false);
+      tmp.remove();
+      console.error = original;
+    }
+  });
+
+  // --- The gate in every framework adapter: closed = the HOST answers the 404 ---
+
+  let fastifyAvailable = true;
+  try {
+    require('fastify');
+  } catch (e) {
+    fastifyAvailable = false;
+  }
+  let koaAvailable = true;
+  try {
+    require('koa');
+  } catch (e) {
+    koaAvailable = false;
+  }
+
+  async function withKoa(buildApp, fn) {
+    const Koa = require('koa');
+    const server = http.createServer(buildApp(new Koa()).callback());
+    servers.add(server);
+    const srv = await new Promise((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve({
+        server,
+        async close() {
+          servers.delete(server);
+          server.closeAllConnections && server.closeAllConnections();
+          await new Promise((r) => server.close(r));
+        },
+      }));
+    });
+    try {
+      return await fn(srv);
+    } finally {
+      await srv.close();
+    }
+  }
+
+  async function withFastify(buildApp, fn) {
+    const fastify = require('fastify');
+    const app = fastify();
+    buildApp(app);
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    try {
+      return await fn({ server: app.server });
+    } finally {
+      await app.close();
+    }
+  }
+
+  const HOST_NOT_FOUND = { error: 'host not found' };
+  const adapters = [
+    {
+      name: 'Express router',
+      available: () => expressAvailable, missing: 'express',
+      start: (cfg, fn) => withExpress((express) => {
+        const app = express();
+        app.use(express.json());
+        app.use(createExpressRouter(cfg));
+        // The host's own catch-all: what a closed agent must fall through to.
+        app.use((req, res) => res.status(404).json(HOST_NOT_FOUND));
+        return app;
+      }, fn),
+    },
+    {
+      name: 'Fastify plugin',
+      available: () => fastifyAvailable, missing: 'fastify',
+      start: (cfg, fn) => withFastify((app) => {
+        app.register(require('../src/middleware').createFastifyPlugin(cfg));
+        app.setNotFoundHandler((req, reply) => reply.code(404).send(HOST_NOT_FOUND));
+      }, fn),
+    },
+    {
+      name: 'Koa middleware',
+      available: () => koaAvailable, missing: 'koa',
+      start: (cfg, fn) => withKoa((app) => {
+        app.use(require('../src/middleware').createKoaMiddleware(cfg));
+        app.use(async (ctx) => {
+          ctx.status = 404;
+          ctx.body = HOST_NOT_FOUND;
+        });
+        return app;
+      }, fn),
+    },
+  ];
+  // /api/chat stays with the raw handler above: its POST needs the raw body
+  // limit to answer 400 without an LLM (the adapters pre-parse through the
+  // host), and Fastify answers GET/OPTIONS on a POST-only route from its
+  // not-found handler before the plugin's hook runs - not an agent entry point.
+  const adapterPaths = agentPaths.filter((p) => !p.path.endsWith('/chat'));
+
+  for (const adapter of adapters) {
+    await asyncTest(`runtime switch: ${adapter.name} falls through to the host's 404 while closed`, async () => {
+      if (!adapter.available()) return console.log(`    (skipped: ${adapter.missing} not installed)`);
+      await quietly(async () => {
+        await withSwitch(null, (cfg) => adapter.start(cfg, async (srv) => {
+          for (const p of adapterPaths) await expectStatus(srv, p, p.open);
+
+          assert.strictEqual(setEnabled(false), true);
+          for (const p of adapterPaths) {
+            const res = await expectStatus(srv, p, 404);
+            assert.deepStrictEqual(JSON.parse(res.body), HOST_NOT_FOUND, `${p.method} ${p.path} was not answered by the host`);
+            for (const h of Object.keys(res.headers)) {
+              assert.ok(!h.startsWith('access-control-'), `${p.method} ${p.path}: CORS header ${h} on a closed agent`);
+            }
+          }
+
+          assert.strictEqual(setEnabled(true), true);
+          for (const p of adapterPaths) await expectStatus(srv, p, p.open);
+        }));
+      });
+    });
+  }
 
   // --- Summary ---
   console.log(`\n  ${passed} passed, ${failed} failed\n`);

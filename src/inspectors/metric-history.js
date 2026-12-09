@@ -20,6 +20,7 @@
 const fs = require('fs');
 const { PerformanceObserver, monitorEventLoopDelay } = require('perf_hooks');
 const { debugTool } = require('../tool-registry');
+const { allows: runtimeSwitchAllows } = require('../runtime-switch');
 const { httpTotals, activeRequests } = require('./http-tracker');
 const { errorTotals } = require('./error-tracking');
 
@@ -121,8 +122,12 @@ function ensureStarted() {
   if (!started) startMetricSampler(envInterval());
 }
 
-/** Takes one sample. A collector that throws has its sample dropped. */
+/**
+ * Takes one sample. A collector that throws has its sample dropped. While the
+ * runtime switch is closed no sample is taken: the history is kept, not extended.
+ */
 function sampleMetrics() {
+  if (!runtimeSwitchAllows()) return;
   try {
     recordSample(collect());
   } catch (e) {
