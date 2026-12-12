@@ -130,7 +130,8 @@ function looksLikeBasicBase64Cred(cred) {
 
 /**
  * Redact secret patterns within a string. If the string parses as a JSON object
- * or array, recursively redact the parsed structure and re-serialize it.
+ * or array and any nested value is redacted, return the re-serialized redacted
+ * JSON; otherwise return the original string verbatim (no decode/re-encode).
  */
 function redactString(value, seen, depth = 0) {
   if (typeof value !== 'string') return value;
@@ -142,7 +143,11 @@ function redactString(value, seen, depth = 0) {
       try {
         const parsed = JSON.parse(trimmed);
         if (parsed !== null && typeof parsed === 'object') {
-          return JSON.stringify(redactValue(parsed, seen, depth + 1));
+          const redacted = redactValue(parsed, seen, depth + 1);
+          if (redacted === parsed) {
+            return value;
+          }
+          return JSON.stringify(redacted);
         }
       } catch {
         // Not valid JSON; fall through to pattern-based string redaction.
@@ -168,13 +173,74 @@ function redactString(value, seen, depth = 0) {
   });
   s = s.replace(JWT_RE, REDACTED);
   s = s.replace(SECRET_PREFIX_RE, REDACTED);
-  return s;
+  return s === value ? value : s;
+}
+
+function redactError(err, seen, depth) {
+  const nextMsg = typeof err.message === 'string'
+    ? redactString(err.message, seen, depth + 1)
+    : err.message;
+  const nextStack = typeof err.stack === 'string'
+    ? redactString(err.stack, seen, depth + 1)
+    : err.stack;
+  const hasCause = Object.prototype.hasOwnProperty.call(err, 'cause');
+  const nextCause = hasCause ? redactValue(err.cause, seen, depth + 1) : undefined;
+
+  let changed = !Object.is(nextMsg, err.message)
+    || !Object.is(nextStack, err.stack)
+    || (hasCause && !Object.is(nextCause, err.cause));
+
+  const keys = Object.keys(err);
+  let nextProps = null;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const val = err[key];
+    let next;
+    if (isSensitiveKey(key)) {
+      next = (val === null || val === undefined || typeof val === 'boolean') ? val : REDACTED;
+    } else {
+      next = redactValue(val, seen, depth + 1);
+    }
+    if (!Object.is(next, val)) {
+      if (!nextProps) nextProps = new Map();
+      nextProps.set(key, next);
+      changed = true;
+    }
+  }
+
+  if (!changed) return err;
+
+  const clone = Object.create(Object.getPrototypeOf(err));
+  for (const name of Object.getOwnPropertyNames(err)) {
+    const desc = Object.getOwnPropertyDescriptor(err, name);
+    if (!desc) continue;
+    if (name === 'message') {
+      Object.defineProperty(clone, name, { ...desc, value: nextMsg });
+    } else if (name === 'stack') {
+      Object.defineProperty(clone, name, { ...desc, value: nextStack });
+    } else if (name === 'cause' && hasCause) {
+      Object.defineProperty(clone, name, { ...desc, value: nextCause });
+    } else if (nextProps && nextProps.has(name)) {
+      Object.defineProperty(clone, name, { ...desc, value: nextProps.get(name) });
+    } else {
+      Object.defineProperty(clone, name, desc);
+    }
+  }
+  for (const sym of Object.getOwnPropertySymbols(err)) {
+    const desc = Object.getOwnPropertyDescriptor(err, sym);
+    if (desc) Object.defineProperty(clone, sym, desc);
+  }
+  return clone;
 }
 
 /**
- * Recursively redact any JS value (primitives, arrays, plain objects, Error,
- * Map, Set, nested JSON strings). Always returns a new structure without
- * mutating the input.
+ * Recursively redact any JS value (primitives, arrays, plain objects, class
+ * instances, Error, Map, Set, nested JSON strings).
+ *
+ * Identity-preserving copy-on-write: any subtree with no redacted values is
+ * returned as the exact original reference (preserving runtime types,
+ * prototypes, methods, Map/Set, Date, Buffer, Symbol keys, and shared
+ * references). Only affected paths are cloned; inputs are never mutated.
  */
 function redactValue(value, seen = new WeakSet(), depth = 0) {
   if (value === null || value === undefined) return value;
@@ -183,55 +249,137 @@ function redactValue(value, seen = new WeakSet(), depth = 0) {
   if (t === 'string') return redactString(value, seen, depth);
   if (t !== 'object') return value;
 
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    Buffer.isBuffer(value) ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value)
+  ) {
+    return value;
+  }
+
   if (depth >= 32) return REDACTED;
   if (seen.has(value)) return '[Circular]';
   seen.add(value);
 
   try {
-    if (value instanceof Date) return value;
-    if (value instanceof RegExp) return value;
-    if (Buffer.isBuffer(value)) return value;
     if (value instanceof Error) {
-      return {
-        name: value.name,
-        message: redactString(value.message, seen, depth + 1),
-      };
+      return redactError(value, seen, depth);
     }
 
     if (Array.isArray(value)) {
-      return value.map((item) => redactValue(item, seen, depth + 1));
+      let changed = false;
+      let out = null;
+      for (let i = 0; i < value.length; i++) {
+        const orig = value[i];
+        const next = redactValue(orig, seen, depth + 1);
+        if (!Object.is(next, orig)) {
+          if (!changed) {
+            changed = true;
+            out = value.slice(0, i);
+          }
+        }
+        if (changed) {
+          out[i] = next;
+        }
+      }
+      return changed ? out : value;
+    }
+
+    if (value instanceof Map) {
+      let changed = false;
+      const entries = [];
+      for (const [k, v] of value.entries()) {
+        const nextKey = typeof k === 'string'
+          ? redactString(k, seen, depth + 1)
+          : redactValue(k, seen, depth + 1);
+        let nextVal;
+        if (typeof k === 'string' && isSensitiveKey(k)) {
+          nextVal = (v === null || v === undefined || typeof v === 'boolean') ? v : REDACTED;
+        } else {
+          nextVal = redactValue(v, seen, depth + 1);
+        }
+        if (!Object.is(nextKey, k) || !Object.is(nextVal, v)) {
+          changed = true;
+        }
+        entries.push([nextKey, nextVal]);
+      }
+      return changed ? new Map(entries) : value;
+    }
+
+    if (value instanceof Set) {
+      let changed = false;
+      const items = [];
+      for (const item of value.values()) {
+        const next = redactValue(item, seen, depth + 1);
+        if (!Object.is(next, item)) {
+          changed = true;
+        }
+        items.push(next);
+      }
+      return changed ? new Set(items) : value;
     }
 
     const safeHashed = value[SAFE_HASHED_KEYS];
     const safeContainers = value[SAFE_CONTAINER_KEYS];
-    const out = {};
+    const keys = Object.keys(value);
+    let changed = false;
+    let outValues = null;
 
-    for (const [key, val] of Object.entries(value)) {
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const val = value[key];
+      let next;
+
       if (safeHashed && safeHashed.has(key) && typeof val === 'string' && HASH_8_HEX_RE.test(val)) {
-        out[key] = val;
-        continue;
-      }
-
-      if (safeContainers && safeContainers.has(key) && val !== null && typeof val === 'object') {
-        out[key] = redactValue(val, seen, depth + 1);
-        continue;
-      }
-
-      if (isSensitiveKey(key)) {
+        next = val;
+      } else if (safeContainers && safeContainers.has(key) && val !== null && typeof val === 'object') {
+        next = redactValue(val, seen, depth + 1);
+      } else if (isSensitiveKey(key)) {
         if (val === null || val === undefined || typeof val === 'boolean') {
-          out[key] = val;
+          next = val;
         } else {
           // Rule 2: string/number -> [REDACTED]; object/array -> whole [REDACTED]
-          out[key] = REDACTED;
+          next = REDACTED;
         }
-        continue;
+      } else {
+        next = redactValue(val, seen, depth + 1);
       }
 
-      out[key] = redactValue(val, seen, depth + 1);
+      if (!Object.is(next, val)) {
+        if (!changed) {
+          changed = true;
+          outValues = new Array(keys.length);
+          for (let j = 0; j < i; j++) {
+            outValues[j] = value[keys[j]];
+          }
+        }
+      }
+      if (changed) {
+        outValues[i] = next;
+      }
     }
 
-    if (safeHashed) markSafeHashedKeys(out, safeHashed);
-    if (safeContainers) markSafeContainerKeys(out, safeContainers);
+    if (!changed) return value;
+
+    const proto = Object.getPrototypeOf(value);
+    const out = proto === Object.prototype ? {} : Object.create(proto);
+    for (let i = 0; i < keys.length; i++) {
+      out[keys[i]] = outValues[i];
+    }
+    // Preserve any non-enumerable own string properties (except those already copied)
+    for (const prop of Object.getOwnPropertyNames(value)) {
+      if (!Object.prototype.propertyIsEnumerable.call(value, prop)) {
+        const desc = Object.getOwnPropertyDescriptor(value, prop);
+        if (desc) Object.defineProperty(out, prop, desc);
+      }
+    }
+    // Preserve own Symbol properties (including SAFE_HASHED_KEYS / SAFE_CONTAINER_KEYS)
+    for (const sym of Object.getOwnPropertySymbols(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, sym);
+      if (desc) Object.defineProperty(out, sym, desc);
+    }
     return out;
   } finally {
     seen.delete(value);

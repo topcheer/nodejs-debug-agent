@@ -570,6 +570,225 @@ async function main() {
     }
   });
 
+  // 5. Identity preservation & copy-on-write (M3 rework)
+  await asyncTest('identity: clean Map, Set, class instance, Date, Buffer, Symbol keys, nested arrays/objects, and shared refs return the exact same reference', async () => {
+    const { redactValue } = loadRedactor();
+
+    class MetricBox {
+      constructor(label, value) {
+        this.label = label;
+        this.value = value;
+      }
+      describe() {
+        return `${this.label}=${this.value}`;
+      }
+    }
+
+    const symKey = Symbol('customMeta');
+    const cleanMap = new Map([['alpha', 1], ['beta', { ok: true }]]);
+    const cleanSet = new Set(['one', 'two']);
+    const cleanInstance = new MetricBox('latency_ms', 42);
+    const cleanDate = new Date('2026-12-13T00:00:00Z');
+    const cleanBuf = Buffer.from('plain-bytes');
+    const cleanRegex = /^ok-\d+$/;
+    const cleanErr = new Error('plain failure');
+    const cleanShared = { host: 'localhost', port: 3000, ratio: NaN };
+    const cleanWithSym = { host: 'localhost', [symKey]: 'keep-me' };
+    const cleanRoot = {
+      map: cleanMap,
+      set: cleanSet,
+      box: cleanInstance,
+      at: cleanDate,
+      buf: cleanBuf,
+      re: cleanRegex,
+      err: cleanErr,
+      symObj: cleanWithSym,
+      nested: [{ a: 1 }, [2, 3]],
+      first: cleanShared,
+      second: cleanShared,
+    };
+
+    assert.strictEqual(redactValue(cleanMap), cleanMap, 'clean Map must return same reference');
+    assert.strictEqual(cleanMap instanceof Map, true);
+    assert.strictEqual(cleanMap.get('alpha'), 1);
+
+    assert.strictEqual(redactValue(cleanSet), cleanSet, 'clean Set must return same reference');
+    assert.strictEqual(cleanSet instanceof Set, true);
+    assert.strictEqual(cleanSet.has('one'), true);
+
+    assert.strictEqual(redactValue(cleanInstance), cleanInstance, 'clean class instance must return same reference');
+    assert.strictEqual(redactValue(cleanInstance).describe(), 'latency_ms=42');
+
+    assert.strictEqual(redactValue(cleanDate), cleanDate);
+    assert.strictEqual(redactValue(cleanBuf), cleanBuf);
+    assert.strictEqual(redactValue(cleanRegex), cleanRegex);
+    assert.strictEqual(redactValue(cleanErr), cleanErr);
+    assert.strictEqual(redactValue(cleanWithSym), cleanWithSym);
+    assert.strictEqual(redactValue(cleanWithSym)[symKey], 'keep-me');
+
+    const outRoot = redactValue(cleanRoot);
+    assert.strictEqual(outRoot, cleanRoot, 'clean root object must return same reference');
+    assert.strictEqual(outRoot.first, outRoot.second, 'shared object reference must be preserved');
+    assert.strictEqual(outRoot.map, cleanMap);
+    assert.strictEqual(outRoot.set, cleanSet);
+    assert.strictEqual(outRoot.box, cleanInstance);
+
+    // End-to-end through registry.execute(): clean runtime types survive intact
+    const toolName = 'm3_identity_clean_tool';
+    registry.register(new ToolDefinition(toolName, 'Returns clean runtime types.', async () => cleanRoot));
+    try {
+      const execRes = await registry.execute(toolName, {});
+      assert.strictEqual(execRes, cleanRoot, 'registry.execute() must preserve reference on clean result');
+      assert.strictEqual(execRes.map instanceof Map, true);
+      assert.strictEqual(execRes.set instanceof Set, true);
+      assert.strictEqual(execRes.box instanceof MetricBox, true);
+      assert.strictEqual(execRes.box.describe(), 'latency_ms=42');
+    } finally {
+      registry.tools.delete(toolName);
+    }
+  });
+
+  test('identity: clean strings including pretty-printed JSON are returned verbatim without decode/re-encode', () => {
+    const { redactString, redactValue } = loadRedactor();
+
+    const prettyJsonObj = '{\n  "host": "localhost",\n  "port": 3000,\n  "password_policy": "min-12"\n}';
+    const prettyJsonArr = '[ 1,  2,  { "ok": true } ]';
+    const plainText = 'service started on port 3000';
+
+    assert.strictEqual(redactString(prettyJsonObj), prettyJsonObj, 'clean JSON object string must not be re-encoded');
+    assert.strictEqual(redactString(prettyJsonArr), prettyJsonArr, 'clean JSON array string must not be re-encoded');
+    assert.strictEqual(redactString(plainText), plainText);
+
+    const container = { a: prettyJsonObj, b: prettyJsonArr, c: plainText };
+    assert.strictEqual(redactValue(container), container, 'object holding only clean JSON strings must be identity');
+  });
+
+  test('copy-on-write: only affected path is cloned when redacting; unaffected subtrees keep original references and input is not mutated', () => {
+    const { redactValue } = loadRedactor();
+
+    class ServiceConn {
+      constructor(host, port, pw, meta) {
+        this.host = host;
+        this.port = port;
+        this.password = pw;
+        this.meta = meta;
+      }
+      describe() {
+        return `${this.host}:${this.port}`;
+      }
+    }
+
+    const cleanBranch = { status: 'ok', metrics: [1, 2, 3] };
+    const safeSibling = { region: 'ap-east-1' };
+    const safeElem = { id: 101, name: 'order' };
+    const shared = { host: 'cache.local', port: 6379 };
+    const safeMeta = { pool_size: 10 };
+    const conn = new ServiceConn('db.local', 5432, 'fake-db-pw-only', safeMeta);
+    const symTag = Symbol('tag');
+    const dirtyObj = {
+      [symTag]: 'preserved-sym',
+      safeSibling,
+      secret_value: 'fake-secret-only',
+      nestedArr: [safeElem, { password: 'fake-nested-pw-only' }],
+    };
+    const root = {
+      cleanBranch,
+      dirtyBranch: dirtyObj,
+      conn,
+      sharedA: shared,
+      sharedB: shared,
+    };
+
+    const out = redactValue(root);
+
+    // Affected path is newly allocated and redacted
+    assert.notStrictEqual(out, root);
+    assert.notStrictEqual(out.dirtyBranch, dirtyObj);
+    assert.notStrictEqual(out.dirtyBranch.nestedArr, dirtyObj.nestedArr);
+    assert.strictEqual(out.dirtyBranch.secret_value, '[REDACTED]');
+    assert.strictEqual(out.dirtyBranch.nestedArr[1].password, '[REDACTED]');
+    assert.strictEqual(out.dirtyBranch[symTag], 'preserved-sym');
+
+    // Unaffected subtrees keep the exact original reference
+    assert.strictEqual(out.cleanBranch, cleanBranch, 'unaffected branch must remain same reference');
+    assert.strictEqual(out.dirtyBranch.safeSibling, safeSibling, 'unaffected sibling must remain same reference');
+    assert.strictEqual(out.dirtyBranch.nestedArr[0], safeElem, 'unaffected array element must remain same reference');
+    assert.strictEqual(out.sharedA, shared);
+    assert.strictEqual(out.sharedB, shared);
+    assert.strictEqual(out.sharedA, out.sharedB);
+
+    // Class instance with secret keeps prototype, methods, and clean subtrees
+    assert.notStrictEqual(out.conn, conn);
+    assert.strictEqual(out.conn instanceof ServiceConn, true, 'cloned class instance must preserve prototype');
+    assert.strictEqual(out.conn.describe(), 'db.local:5432');
+    assert.strictEqual(out.conn.password, '[REDACTED]');
+    assert.strictEqual(out.conn.meta, safeMeta);
+
+    // Input objects must NOT be mutated
+    assert.strictEqual(dirtyObj.secret_value, 'fake-secret-only');
+    assert.strictEqual(dirtyObj.nestedArr[1].password, 'fake-nested-pw-only');
+    assert.strictEqual(conn.password, 'fake-db-pw-only');
+  });
+
+  test('copy-on-write: Map and Set containing secrets return new Map/Set with secrets redacted without mutating originals', () => {
+    const { redactValue } = loadRedactor();
+
+    const safeSub = { ok: true };
+    const secretMap = new Map([
+      ['token', 'fake-map-token-only'],
+      ['safe', safeSub],
+      ['url:postgres://demo:fake-map-pw@db.local:5432/app', 1],
+      ['endpoint', 'https://demo:fake-val-pw@api.local/v1'],
+    ]);
+
+    const outMap = redactValue(secretMap);
+    assert.strictEqual(outMap instanceof Map, true, 'redacted Map must remain a Map');
+    assert.notStrictEqual(outMap, secretMap);
+    assert.strictEqual(outMap.get('token'), '[REDACTED]');
+    assert.strictEqual(outMap.get('safe'), safeSub, 'unaffected Map value must remain same reference');
+    assert.strictEqual(outMap.get('url:postgres://[REDACTED]@db.local:5432/app'), 1);
+    assert.strictEqual(outMap.get('endpoint'), 'https://[REDACTED]@api.local/v1');
+    assert.strictEqual(outMap.has('url:postgres://demo:fake-map-pw@db.local:5432/app'), false);
+    // Original Map untouched
+    assert.strictEqual(secretMap.get('token'), 'fake-map-token-only');
+    assert.strictEqual(secretMap.get('endpoint'), 'https://demo:fake-val-pw@api.local/v1');
+
+    const secretSet = new Set([
+      'safe-label',
+      safeSub,
+      'postgres://demo:fake-set-pw@db.local:5432/app',
+    ]);
+    const outSet = redactValue(secretSet);
+    assert.strictEqual(outSet instanceof Set, true, 'redacted Set must remain a Set');
+    assert.notStrictEqual(outSet, secretSet);
+    assert.strictEqual(outSet.has('safe-label'), true);
+    assert.strictEqual(outSet.has(safeSub), true);
+    assert.strictEqual(outSet.has('postgres://[REDACTED]@db.local:5432/app'), true);
+    assert.strictEqual(outSet.has('postgres://demo:fake-set-pw@db.local:5432/app'), false);
+    // Original Set untouched
+    assert.strictEqual(secretSet.has('postgres://demo:fake-set-pw@db.local:5432/app'), true);
+  });
+
+  test('circular references: cycles are replaced with [Circular] without infinite recursion while preserving redaction', () => {
+    const { redactValue } = loadRedactor();
+
+    const cleanCycle = { label: 'loop' };
+    cleanCycle.self = cleanCycle;
+    const outCleanCycle = redactValue(cleanCycle);
+    assert.strictEqual(outCleanCycle.label, 'loop');
+    assert.strictEqual(outCleanCycle.self, '[Circular]');
+    assert.strictEqual(cleanCycle.self, cleanCycle, 'original cycle must not be mutated');
+    assert.doesNotThrow(() => JSON.stringify(outCleanCycle));
+
+    const secretCycle = { password: 'fake-cycle-pw-only' };
+    secretCycle.self = secretCycle;
+    const outSecretCycle = redactValue(secretCycle);
+    assert.strictEqual(outSecretCycle.password, '[REDACTED]');
+    assert.strictEqual(outSecretCycle.self, '[Circular]');
+    assert.strictEqual(secretCycle.password, 'fake-cycle-pw-only');
+    assert.strictEqual(secretCycle.self, secretCycle);
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
