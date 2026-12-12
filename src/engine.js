@@ -215,16 +215,10 @@ class DebugEngine {
         return;
       }
 
-      // LLM wants to call tools → add the assistant message with tool calls
+      // LLM wants to call tools → add the assistant message with tool calls.
+      // Tool result messages must immediately follow assistant(tool_calls)
+      // with no intervening messages.
       session.addMessage({ role: 'assistant', content: contentBuilder, tool_calls: toolCalls });
-
-      // If LLM returned empty content with tool calls, prompt it to summarize after tools
-      if (!contentBuilder.trim() && round > 0) {
-        session.addMessage({
-          role: 'system',
-          content: 'After reviewing the tool results above, provide a concise analysis of what you found.',
-        });
-      }
 
       // Execute each tool call
       for (const tc of toolCalls) {

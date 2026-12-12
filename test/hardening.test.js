@@ -12,17 +12,20 @@
  */
 
 const assert = require('assert');
+const { EventEmitter } = require('events');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
 const {
   AgentConfig, DebugEngine, ChatSession, ToolDefinition, ToolRegistry,
-  createHttpHandler, createExpressRouter, setEnabled, isEnabled,
+  createHttpHandler, createExpressRouter, setEnabled, isEnabled, registry,
 } = require('../src');
 const { RequestGuard, RateLimiter, clientIP } = require('../src/middleware');
 const runtimeSwitch = require('../src/runtime-switch');
 const recorder = require('../src/inspectors/metric-history');
+const { registerConfig, configs: registeredConfigs, configSources } = require('../src/inspectors/config');
+const { registerWSServer, wsServers } = require('../src/inspectors/websocket');
 const { render } = require('../src/web/chat-page');
 
 let passed = 0;
@@ -1065,6 +1068,184 @@ async function main() {
       });
     });
   }
+
+  // ==================== M1: engine message order, config secrets, websocket ====================
+
+  await asyncTest('engine: tool results immediately follow assistant(tool_calls) across multi-round calls', async () => {
+    const cfg = hardeningConfig((c) => {
+      c.apiKey = 'test-key';
+      c.llm.maxToolRounds = 5;
+    });
+    const engine = new DebugEngine(cfg);
+
+    const capturedRequests = [];
+    let callNum = 0;
+    engine.llm.chatCompletionStreamRaw = (req, handler) => {
+      capturedRequests.push(JSON.parse(JSON.stringify(req.messages)));
+      const round = callNum++;
+      setImmediate(() => {
+        if (round === 0) {
+          handler.onComplete([
+            { id: 'call_1', type: 'function', function: { name: 'get_uptime', arguments: '{}' } },
+          ], 'tool_calls', null);
+        } else if (round === 1) {
+          // round > 0 with empty content previously injected a system message between assistant(tool_calls) and tool results.
+          handler.onComplete([
+            { id: 'call_2', type: 'function', function: { name: 'get_uptime', arguments: '{}' } },
+            { id: 'call_3', type: 'function', function: { name: 'get_process_info', arguments: '{}' } },
+          ], 'tool_calls', null);
+        } else {
+          handler.onContent('Done.');
+          handler.onComplete([], 'stop', null);
+        }
+      });
+    };
+
+    let completed = false;
+    let errMsg = null;
+    await engine.chat('check runtime', 'm1-order-session', {
+      onContent: () => {},
+      onToolStart: () => {},
+      onToolResult: () => {},
+      onContextCompressed: () => {},
+      onComplete: () => { completed = true; },
+      onError: (e) => { errMsg = e; },
+    });
+
+    assert.strictEqual(errMsg, null, `unexpected engine error: ${errMsg}`);
+    assert.strictEqual(completed, true, 'engine should complete');
+    assert.strictEqual(capturedRequests.length, 3, 'expected 3 LLM rounds');
+
+    // Inspect the messages sent on round 2 (immediately after round 1's empty-content tool calls).
+    const round2Messages = capturedRequests[2];
+    const roles = round2Messages.map((m) => m.role);
+    assert.deepStrictEqual(
+      roles,
+      ['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'tool'],
+      `unexpected message role sequence: ${JSON.stringify(roles)}`
+    );
+    assert.strictEqual(round2Messages[3].tool_call_id, 'call_1');
+    assert.strictEqual(round2Messages[5].tool_call_id, 'call_2');
+    assert.strictEqual(round2Messages[6].tool_call_id, 'call_3');
+
+    // Invariant across every request: every assistant message with tool_calls is
+    // immediately followed by matching tool result messages with no intervening messages.
+    for (const msgs of capturedRequests) {
+      for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+          for (let j = 0; j < m.tool_calls.length; j++) {
+            const next = msgs[i + 1 + j];
+            assert.ok(next, `missing tool result at index ${i + 1 + j}`);
+            assert.strictEqual(next.role, 'tool', `expected role=tool after assistant(tool_calls), got ${next.role}`);
+            assert.strictEqual(next.tool_call_id, m.tool_calls[j].id);
+          }
+        }
+      }
+    }
+  });
+
+  await asyncTest('config tools: show_sensitive is removed and sensitive values are always masked', async () => {
+    const schemas = registry.allSchemas();
+    for (const toolName of ['get_config_snapshot', 'get_env_vars']) {
+      const schema = schemas.find((s) => s.function.name === toolName);
+      assert.ok(schema, `${toolName} schema missing`);
+      const props = schema.function.parameters.properties || {};
+      assert.ok(!('show_sensitive' in props), `${toolName} schema must not expose show_sensitive`);
+    }
+
+    const cfgName = 'm1_secret_test_cfg';
+    const prevSecret = process.env.M1_TEST_API_SECRET;
+    const prevHost = process.env.M1_TEST_PUBLIC_HOST;
+    process.env.M1_TEST_API_SECRET = 'super-secret-env-token-999';
+    process.env.M1_TEST_PUBLIC_HOST = '127.0.0.1';
+
+    try {
+      registerConfig(cfgName, {
+        host: 'localhost',
+        db_password: 'super-secret-db-pass',
+        nested: { api_key: 'sk-secret-key-123', region: 'us-east-1' },
+      });
+
+      const single = await registry.execute('get_config_snapshot', {
+        config_name: cfgName,
+        show_sensitive: true,
+      });
+      assert.strictEqual(single.values.host, 'localhost');
+      assert.strictEqual(single.values.db_password, '***');
+      assert.strictEqual(single.values.nested.api_key, '***');
+      assert.strictEqual(single.values.nested.region, 'us-east-1');
+      assert.ok(!JSON.stringify(single).includes('super-secret-db-pass'));
+      assert.ok(!JSON.stringify(single).includes('sk-secret-key-123'));
+
+      const all = await registry.execute('get_config_snapshot', { show_sensitive: true });
+      assert.strictEqual(all.configs[cfgName].db_password, '***');
+      assert.strictEqual(all.configs[cfgName].nested.api_key, '***');
+      assert.ok(!JSON.stringify(all).includes('super-secret-db-pass'));
+
+      const envRes = await registry.execute('get_env_vars', {
+        prefix: 'M1_TEST_',
+        show_sensitive: true,
+      });
+      assert.strictEqual(envRes.variables.M1_TEST_API_SECRET, '***');
+      assert.strictEqual(envRes.variables.M1_TEST_PUBLIC_HOST, '127.0.0.1');
+      assert.strictEqual(envRes.masked_count, 1);
+      assert.ok(!JSON.stringify(envRes).includes('super-secret-env-token-999'));
+    } finally {
+      registeredConfigs.delete(cfgName);
+      if (prevSecret === undefined) delete process.env.M1_TEST_API_SECRET;
+      else process.env.M1_TEST_API_SECRET = prevSecret;
+      if (prevHost === undefined) delete process.env.M1_TEST_PUBLIC_HOST;
+      else process.env.M1_TEST_PUBLIC_HOST = prevHost;
+    }
+  });
+
+  await asyncTest('config tools: get_config_sources returns numeric registered_source_count', async () => {
+    const cfgName = 'm1_sources_test_cfg';
+    try {
+      registerConfig(cfgName, { port: 3000 }, { port: 'env' });
+      const res = await registry.execute('get_config_sources', {});
+      assert.strictEqual(typeof res.registered_source_count, 'number',
+        `expected numeric registered_source_count, got ${res.registered_source_count}`);
+      assert.strictEqual(res.registered_source_count, Object.keys(res.registered_sources).length);
+      assert.ok(res.registered_source_count >= 1);
+    } finally {
+      registeredConfigs.delete(cfgName);
+      configSources.delete(cfgName);
+    }
+  });
+
+  await asyncTest('websocket inspector: registerWSServer observes messages without echoing them back', async () => {
+    const serverName = 'm1_ws_observe_only';
+    const fakeWss = new EventEmitter();
+    const fakeWs = new EventEmitter();
+    const sentFrames = [];
+    fakeWs.readyState = 1; // OPEN
+    fakeWs.send = (data) => { sentFrames.push(data); };
+
+    try {
+      const beforeStats = await registry.execute('get_ws_stats', {});
+      registerWSServer(serverName, fakeWss);
+      fakeWss.emit('connection', fakeWs, { socket: { remoteAddress: '127.0.0.1' } });
+      fakeWs.emit('message', 'host-protocol-frame-1');
+      fakeWs.emit('message', 'host-protocol-frame-2');
+
+      assert.deepStrictEqual(sentFrames, [],
+        `registerWSServer must not echo incoming messages back, sent: ${JSON.stringify(sentFrames)}`);
+
+      const conns = await registry.execute('get_ws_connections', { server_name: serverName });
+      assert.strictEqual(conns.active_connections, 1);
+      assert.strictEqual(conns.connections[0].messages_received, 2);
+      assert.strictEqual(conns.connections[0].messages_sent, 0);
+
+      const afterStats = await registry.execute('get_ws_stats', {});
+      assert.strictEqual(afterStats.total_messages_received - beforeStats.total_messages_received, 2);
+      assert.strictEqual(afterStats.total_messages_sent, beforeStats.total_messages_sent);
+    } finally {
+      fakeWs.emit('close');
+      wsServers.delete(serverName);
+    }
+  });
 
   // --- Summary ---
   console.log(`\n  ${passed} passed, ${failed} failed\n`);

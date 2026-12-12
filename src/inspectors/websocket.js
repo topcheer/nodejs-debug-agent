@@ -41,19 +41,10 @@ function registerWSServer(name, wss) {
 
     connectionRegistry.set(connId, connInfo);
 
-    // Track incoming messages
-    ws.on('message', (data) => {
+    // Track incoming messages (observe only - never send/echo on the host socket)
+    ws.on('message', () => {
       connInfo.messagesReceived++;
       totalMessagesReceived++;
-
-      // Echo back if it's an echo server (handled by the app normally)
-      try {
-        if (ws.readyState === 1) { // OPEN
-          ws.send(data);
-          connInfo.messagesSent++;
-          totalMessagesSent++;
-        }
-      } catch {}
     });
 
     ws.on('close', () => {

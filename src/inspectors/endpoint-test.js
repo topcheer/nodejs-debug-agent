@@ -11,6 +11,11 @@ const {
 const testedRoutes = new Set(); // 'METHOD /path'
 let _baseUrl = null;
 
+// Replaceable runtime knobs (overridable in tests)
+const _sources = {
+  timeoutMs: 10000,
+};
+
 /**
  * Set the base URL for endpoint testing.
  * @param {string} url - Base URL (e.g. 'http://localhost:3000')
@@ -38,17 +43,18 @@ function recordTestedRoute(method, path) {
 
 // ── Target validation (SSRF guard) ─────────────────────────────
 //
-// A relative path is always resolved against the app's own base URL. An
-// absolute URL is only accepted when its scheme is http/https AND its host is
-// loopback or explicitly allowlisted via DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS
-// (comma-separated, exact host match, case-insensitive). Anything else — the
-// cloud metadata service, internal network, file://, ftp:// — is rejected
-// before any request is made.
+// Relative paths are concatenated with the app's own base URL and then the
+// resulting URL is parsed and validated with the exact same rule as absolute
+// URLs: scheme must be http/https AND host must be loopback or explicitly
+// allowlisted via DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS (comma-separated, exact
+// host match, case-insensitive). This blocks userinfo/host-hijack payloads
+// like "x@evil.com/" or ".evil.com/" as well as off-loopback absolute URLs,
+// cloud metadata, file://, ftp://, etc.
 
 const ERR_TARGET_REJECTED = 'endpoint target rejected: only loopback hosts or hosts in DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS are allowed';
 
 // Anything with a scheme prefix ("http://", "file:///", "http:evil") is treated
-// as absolute; everything else is a path on the app's own base URL.
+// as absolute; everything else is resolved against the app's own base URL.
 const ABSOLUTE_URL_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 function isLoopbackHost(hostname) {
@@ -71,12 +77,13 @@ function allowedHosts() {
  * @returns {{ url?: string, error?: string }} the URL to fetch, or an error.
  */
 function resolveEndpointTarget(path) {
-  if (!ABSOLUTE_URL_RE.test(path)) {
-    return { url: `${getBaseUrl()}${path}` };
+  if (typeof path !== 'string' || path.length === 0) {
+    return { error: ERR_TARGET_REJECTED };
   }
+  const candidate = ABSOLUTE_URL_RE.test(path) ? path : `${getBaseUrl()}${path}`;
   let parsed;
   try {
-    parsed = new URL(path);
+    parsed = new URL(candidate);
   } catch {
     return { error: ERR_TARGET_REJECTED };
   }
@@ -88,6 +95,30 @@ function resolveEndpointTarget(path) {
     return { error: ERR_TARGET_REJECTED };
   }
   return { url: parsed.href };
+}
+
+/**
+ * Run an async fetch+body operation under an AbortController timeout.
+ */
+async function runWithTimeout(timeoutMs, fn) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  if (timer.unref) timer.unref();
+
+  try {
+    return await fn(controller.signal);
+  } catch (e) {
+    if (timedOut) {
+      throw new Error(`request timed out after ${timeoutMs} ms`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -171,7 +202,7 @@ debugTool('test_endpoint', 'Make an HTTP request to your own application and ret
     const url = target.url;
     const start = Date.now();
 
-    const fetchOptions = { method: httpMethod, headers: {} };
+    const fetchOptions = { method: httpMethod, headers: {}, redirect: 'manual' };
 
     // Merge custom headers
     if (headers && typeof headers === 'object') {
@@ -191,25 +222,30 @@ debugTool('test_endpoint', 'Make an HTTP request to your own application and ret
     }
 
     try {
-      const response = await fetch(url, fetchOptions);
-      const duration_ms = Date.now() - start;
+      const { response, responseBody, duration_ms } = await runWithTimeout(_sources.timeoutMs, async (signal) => {
+        const res = await fetch(url, { ...fetchOptions, signal });
+        const elapsed = Date.now() - start;
 
-      // Read response body
-      let responseBody;
-      const contentType = response.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        try {
-          responseBody = await response.json();
-        } catch {
-          responseBody = await response.text();
+        // Read response body
+        let parsedBody;
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          try {
+            parsedBody = await res.json();
+          } catch (err) {
+            if (signal.aborted) throw err;
+            parsedBody = await res.text();
+          }
+        } else {
+          parsedBody = await res.text();
+          // Try to parse as JSON anyway
+          if (parsedBody.trim().startsWith('{') || parsedBody.trim().startsWith('[')) {
+            try { parsedBody = JSON.parse(parsedBody); } catch {}
+          }
         }
-      } else {
-        responseBody = await response.text();
-        // Try to parse as JSON anyway
-        if (responseBody.trim().startsWith('{') || responseBody.trim().startsWith('[')) {
-          try { responseBody = JSON.parse(responseBody); } catch {}
-        }
-      }
+
+        return { response: res, responseBody: parsedBody, duration_ms: elapsed };
+      });
 
       // Record tested route
       recordTestedRoute(httpMethod, path);
@@ -272,6 +308,7 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
         const fetchOptions = {
           method: httpMethod,
           headers: test.headers || {},
+          redirect: 'manual',
         };
 
         if (test.body && ['POST', 'PUT', 'PATCH'].includes(httpMethod)) {
@@ -284,22 +321,26 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
           }
         }
 
-        const response = await fetch(url, fetchOptions);
-        const duration_ms = Date.now() - start;
-        const status = response.status;
+        const { status, duration_ms, body } = await runWithTimeout(_sources.timeoutMs, async (signal) => {
+          const response = await fetch(url, { ...fetchOptions, signal });
+          const elapsed = Date.now() - start;
+
+          // Read body (truncated for batch)
+          let parsedBody;
+          try {
+            parsedBody = await response.text();
+            if (parsedBody.length > 500) parsedBody = parsedBody.substring(0, 500) + '... (truncated)';
+            try { parsedBody = JSON.parse(parsedBody); } catch {}
+          } catch (err) {
+            if (signal.aborted) throw err;
+            parsedBody = null;
+          }
+
+          return { status: response.status, duration_ms: elapsed, body: parsedBody };
+        });
 
         // Record tested route
         recordTestedRoute(httpMethod, test.path);
-
-        // Read body (truncated for batch)
-        let body;
-        try {
-          body = await response.text();
-          if (body.length > 500) body = body.substring(0, 500) + '... (truncated)';
-          try { body = JSON.parse(body); } catch {}
-        } catch {
-          body = null;
-        }
 
         // Assert expected status
         const expected = test.expected_status;
@@ -385,4 +426,4 @@ debugTool('get_endpoint_coverage', 'Compare registered application routes agains
   }
 );
 
-module.exports = { setBaseUrl, getBaseUrl, testedRoutes, resolveEndpointTarget };
+module.exports = { setBaseUrl, getBaseUrl, testedRoutes, resolveEndpointTarget, _sources };

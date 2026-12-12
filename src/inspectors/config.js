@@ -69,9 +69,8 @@ function setConfigSources(name, sources) {
 // ── get_config_snapshot ─────────────────────────────────────────
 debugTool('get_config_snapshot', 'Get all registered config values with automatic masking of sensitive keys (password, secret, token, api_key, private_key, credential). Sensitive values are replaced with "***".', {
   config_name: { type: 'string', description: 'Specific config name to inspect. If omitted, returns all registered configs.', required: false },
-  show_sensitive: { type: 'boolean', description: 'If true, show sensitive values unmasked (use with caution). Default: false.', required: false },
 })(
-  async function getConfigSnapshot({ config_name, show_sensitive }) {
+  async function getConfigSnapshot({ config_name }) {
     if (config_name) {
       const cfg = configs.get(config_name);
       if (!cfg) {
@@ -82,7 +81,7 @@ debugTool('get_config_snapshot', 'Get all registered config values with automati
       }
       return {
         config_name,
-        values: show_sensitive ? cfg : maskConfigObject(cfg),
+        values: maskConfigObject(cfg),
         source: configSources.get(config_name) || null,
       };
     }
@@ -90,7 +89,7 @@ debugTool('get_config_snapshot', 'Get all registered config values with automati
     // All configs
     const all = {};
     for (const [name, cfg] of configs) {
-      all[name] = show_sensitive ? cfg : maskConfigObject(cfg);
+      all[name] = maskConfigObject(cfg);
     }
 
     return {
@@ -104,9 +103,8 @@ debugTool('get_config_snapshot', 'Get all registered config values with automati
 // ── get_env_vars ────────────────────────────────────────────────
 debugTool('get_env_vars', 'Get process.env environment variables with optional prefix filter. Sensitive values (password, secret, token, api_key, etc.) are automatically masked as "***".', {
   prefix: { type: 'string', description: 'Only return env vars starting with this prefix (e.g. "REDIS", "DATABASE"). Case-insensitive.', required: false },
-  show_sensitive: { type: 'boolean', description: 'If true, show sensitive values unmasked (use with caution). Default: false.', required: false },
 })(
-  async function getEnvVars({ prefix, show_sensitive }) {
+  async function getEnvVars({ prefix }) {
     const vars = {};
     let total = 0;
     let masked = 0;
@@ -117,7 +115,7 @@ debugTool('get_env_vars', 'Get process.env environment variables with optional p
       }
       total++;
 
-      if (!show_sensitive && SENSITIVE_KEY_RE.test(key)) {
+      if (SENSITIVE_KEY_RE.test(key)) {
         vars[key] = '***';
         masked++;
       } else {
@@ -127,7 +125,7 @@ debugTool('get_env_vars', 'Get process.env environment variables with optional p
 
     return {
       total_count: total,
-      masked_count: show_sensitive ? 0 : masked,
+      masked_count: masked,
       prefix: prefix || null,
       variables: vars,
     };
@@ -182,7 +180,7 @@ debugTool('get_config_sources', 'Get config provenance: which config values came
     }
 
     return {
-      registered_source_count: all.length,
+      registered_source_count: configSources.size,
       registered_sources: all,
       inferred_from_env: envInferred,
       hint: 'Sources can be: "env" (environment variable), "file" (config file), "default" (hardcoded default), or "override" (runtime override).',

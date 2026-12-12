@@ -463,9 +463,9 @@ async function main() {
     delete process.env.DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS;
     const base = getBaseUrl();
 
-    // Relative paths keep working exactly as before.
+    // Valid relative paths keep working; malformed ones without a leading slash fail URL validation.
     assert.deepStrictEqual(resolveEndpointTarget('/api/health'), { url: `${base}/api/health` });
-    assert.deepStrictEqual(resolveEndpointTarget('api/health'), { url: `${base}api/health` });
+    assert.ok(resolveEndpointTarget('api/health').error, 'concatenating without leading slash onto port produces an invalid URL');
     assert.deepStrictEqual(resolveEndpointTarget('/x?y=http://evil.com'), { url: `${base}/x?y=http://evil.com` });
 
     // Loopback absolute URLs are accepted.
@@ -547,6 +547,124 @@ async function main() {
 
     const viaAbs = await registry.execute('test_endpoint', { path: `${app.url}/x` });
     assert.strictEqual(viaAbs.status, 200, JSON.stringify(viaAbs));
+  });
+
+  test('SSRF: relative-looking paths that hijack the host after concatenation are rejected', () => {
+    delete process.env.DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS;
+    const savedBase = getBaseUrl();
+    try {
+      setBaseUrl('http://localhost:3000');
+      for (const tricky of [
+        'x@evil.com/',
+        '@evil.com/secret',
+        '@169.254.169.254/latest/meta-data',
+        '.evil.com/x',
+      ]) {
+        const t = resolveEndpointTarget(tricky);
+        assert.ok(t.error && t.error.includes(REJECTED), `${tricky} should be rejected, got ${JSON.stringify(t)}`);
+      }
+
+      // Scheme-less base URL without port could be turned into localhost.evil.com
+      setBaseUrl('http://localhost');
+      const dotBypass = resolveEndpointTarget('.evil.com/x');
+      assert.ok(dotBypass.error && dotBypass.error.includes(REJECTED), `.evil.com/x should be rejected, got ${JSON.stringify(dotBypass)}`);
+
+      // Relative path with non-loopback base URL is also validated against the same rule
+      setBaseUrl('http://evil.com:3000');
+      const nonLoopbackBase = resolveEndpointTarget('/api/health');
+      assert.ok(nonLoopbackBase.error && nonLoopbackBase.error.includes(REJECTED),
+        `non-loopback base should be rejected, got ${JSON.stringify(nonLoopbackBase)}`);
+    } finally {
+      setBaseUrl(savedBase);
+    }
+  });
+
+  await asyncTest('SSRF: test_endpoint and batch_test_endpoints reject userinfo relative-path bypass', async () => {
+    const single = await registry.execute('test_endpoint', { path: 'x@evil.com/' });
+    assert.ok(single.error && single.error.includes(REJECTED), JSON.stringify(single));
+
+    const batch = await registry.execute('batch_test_endpoints', {
+      tests: [
+        { path: 'x@evil.com/' },
+        { path: '@169.254.169.254/latest/meta-data' },
+      ],
+    });
+    assert.strictEqual(batch.failed, 2);
+    assert.ok(batch.results[0].error.includes(REJECTED), JSON.stringify(batch.results[0]));
+    assert.ok(batch.results[1].error.includes(REJECTED), JSON.stringify(batch.results[1]));
+  });
+
+  await asyncTest('SSRF: test_endpoint and batch_test_endpoints do not auto-follow redirects', async () => {
+    let targetHits = 0;
+    const targetSrv = http.createServer((req, res) => {
+      targetHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ secret: 'reached-redirect-target' }));
+    });
+    await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r));
+    const targetPort = targetSrv.address().port;
+
+    const redirSrv = http.createServer((req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/secret` });
+      res.end('moved');
+    });
+    await new Promise((r) => redirSrv.listen(0, '127.0.0.1', r));
+    const redirPort = redirSrv.address().port;
+
+    try {
+      const single = await registry.execute('test_endpoint', {
+        path: `http://127.0.0.1:${redirPort}/start`,
+      });
+      assert.strictEqual(single.status, 302, `expected 302 without following redirect, got ${JSON.stringify(single)}`);
+      assert.strictEqual(single.headers.location, `http://127.0.0.1:${targetPort}/secret`);
+      assert.strictEqual(targetHits, 0, 'redirect target must not be fetched automatically');
+
+      const batch = await registry.execute('batch_test_endpoints', {
+        tests: [{ path: `http://127.0.0.1:${redirPort}/start`, expected_status: 302 }],
+      });
+      assert.strictEqual(batch.passed, 1, JSON.stringify(batch));
+      assert.strictEqual(batch.results[0].status, 302);
+      assert.strictEqual(targetHits, 0, 'batch redirect target must not be fetched automatically');
+    } finally {
+      targetSrv.closeAllConnections && targetSrv.closeAllConnections();
+      redirSrv.closeAllConnections && redirSrv.closeAllConnections();
+      await new Promise((r) => targetSrv.close(r));
+      await new Promise((r) => redirSrv.close(r));
+    }
+  });
+
+  await asyncTest('endpoint testing: test_endpoint and batch_test_endpoints enforce a request timeout', async () => {
+    const endpointMod = require('../src/inspectors/endpoint-test');
+    assert.ok(endpointMod._sources && typeof endpointMod._sources.timeoutMs === 'number' && endpointMod._sources.timeoutMs > 0,
+      'endpoint-test must configure a positive default timeoutMs');
+
+    const prevTimeout = endpointMod._sources.timeoutMs;
+    endpointMod._sources.timeoutMs = 150;
+
+    const slowSrv = http.createServer((req, res) => {
+      // Intentionally never respond within timeout
+    });
+    await new Promise((r) => slowSrv.listen(0, '127.0.0.1', r));
+    const slowPort = slowSrv.address().port;
+
+    try {
+      const single = await registry.execute('test_endpoint', {
+        path: `http://127.0.0.1:${slowPort}/hang`,
+      });
+      assert.ok(single.error && /timed out/i.test(single.error),
+        `expected timeout error from test_endpoint, got ${JSON.stringify(single)}`);
+
+      const batch = await registry.execute('batch_test_endpoints', {
+        tests: [{ path: `http://127.0.0.1:${slowPort}/hang` }],
+      });
+      assert.strictEqual(batch.failed, 1);
+      assert.ok(batch.results[0].error && /timed out/i.test(batch.results[0].error),
+        `expected timeout error from batch_test_endpoints, got ${JSON.stringify(batch.results[0])}`);
+    } finally {
+      endpointMod._sources.timeoutMs = prevTimeout;
+      slowSrv.closeAllConnections && slowSrv.closeAllConnections();
+      await new Promise((r) => slowSrv.close(r));
+    }
   });
 
   await app.close();
