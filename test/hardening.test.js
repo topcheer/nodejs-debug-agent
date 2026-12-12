@@ -484,11 +484,14 @@ async function main() {
     assert.ok(limiter.hits.size <= 2, 'table was not reset');
   });
 
-  test('clientIP ignores port and honours X-Forwarded-For', () => {
+  test('clientIP ignores port, ignores X-Forwarded-For from untrusted peers, and walks trusted proxies right-to-left', () => {
     assert.strictEqual(clientIP({ headers: {}, remoteAddress: '198.51.100.7' }), '198.51.100.7');
     assert.strictEqual(clientIP({ headers: {}, remoteAddress: '198.51.100.7:4444' }), '198.51.100.7');
     assert.strictEqual(clientIP({ headers: {}, remoteAddress: '[2001:db8::1]:4444' }), '2001:db8::1');
-    assert.strictEqual(clientIP({ headers: { 'x-forwarded-for': '203.0.113.5, 10.0.0.1' }, remoteAddress: '198.51.100.7' }), '203.0.113.5');
+    // Untrusted public peer: X-Forwarded-For is ignored
+    assert.strictEqual(clientIP({ headers: { 'x-forwarded-for': '203.0.113.5, 10.0.0.1' }, remoteAddress: '198.51.100.7' }), '198.51.100.7');
+    // Trusted private/loopback peer: skip trusted 10.0.0.1 from right to left
+    assert.strictEqual(clientIP({ headers: { 'x-forwarded-for': '203.0.113.5, 10.0.0.1' }, remoteAddress: '127.0.0.1' }), '203.0.113.5');
   });
 
   // ==================== Chat UI ====================

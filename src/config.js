@@ -16,12 +16,16 @@
  *   - maxHistoryMessages → stored messages per session (oldest whole rounds dropped).
  *   - maxBodyBytes  → oversized POST bodies answer 413.
  *   - rateLimitPerMinute → POST /api/chat is limited per client IP (429).
+ *   - trustedProxies → extra proxy IPs/CIDRs (DEBUG_AGENT_TRUSTED_PROXIES) allowed to
+ *     supply X-Forwarded-For in addition to loopback and private networks.
  *   - allowMutatingTools=false → tools that change state (trigger_gc, set_log_level,
  *     clear_cache, non-GET/HEAD/OPTIONS endpoint tests) are hidden from the LLM and refused.
  *   - metricsIntervalSeconds → cadence of the flight recorder behind get_metric_history /
  *     get_metric_trends (default 10; 0 disables it; other values outside 1..3600 fall back
  *     to the default).
  */
+
+const { normalizeTrustedProxyEntries } = require('./client-ip');
 
 function envInt(key, defaultVal) {
   const val = process.env[key];
@@ -98,6 +102,14 @@ class AgentConfig {
 
     // POST /api/chat requests per client IP per minute (0 = unlimited).
     this.rateLimitPerMinute = intOpt(opts, 'rateLimitPerMinute', 'DEBUG_AGENT_RATE_LIMIT', 60);
+
+    // Extra trusted reverse proxies (IPs or CIDRs, comma-separated via
+    // DEBUG_AGENT_TRUSTED_PROXIES or passed as string / string[]). Loopback and
+    // private/link-local networks are always trusted by default.
+    const rawTrusted = opts.trustedProxies !== undefined && opts.trustedProxies !== null
+      ? opts.trustedProxies
+      : (process.env.DEBUG_AGENT_TRUSTED_PROXIES || '');
+    this.trustedProxies = normalizeTrustedProxyEntries(rawTrusted);
 
     // Tools with side effects (trigger_gc, set_log_level, clear_cache, non-safe
     // HTTP in endpoint testing). Off by default: they are hidden from the LLM

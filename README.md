@@ -511,6 +511,7 @@ debugTool('check_redis', 'Check Redis connection', {})(
 | `DEBUG_AGENT_MAX_HISTORY` | `100` | Stored messages per session (oldest whole rounds dropped) |
 | `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond) |
 | `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond) |
+| `DEBUG_AGENT_TRUSTED_PROXIES` | *(empty)* | Comma-separated proxy IPs or CIDRs (e.g. `203.0.113.0/24, 2001:db8::/48`) allowed to supply `X-Forwarded-For`. Loopback (`127.0.0.0/8`, `::1`) and private/link-local ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`) are trusted by default. When deployed behind a public reverse proxy, you must add the proxy's IP/CIDR here, otherwise all clients are counted as the same address and share one rate-limit budget |
 | `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `register_health_check`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target with an absolute URL (exact host match, case-insensitive). Loopback is always allowed |
 | `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples (720 kept = 2 h at the default); `0` disables `get_metric_trends` / `get_metric_history`, any other value outside 1..3600 falls back to 10 |
@@ -525,6 +526,7 @@ app.use(createExpressRouter({
   corsOrigin: '*',                            // '*' + apiKey = same-origin only
   maxSessions: 200, sessionTtlSeconds: 3600, maxHistoryMessages: 100,
   maxBodyBytes: 1048576, rateLimitPerMinute: 60,
+  trustedProxies: process.env.DEBUG_AGENT_TRUSTED_PROXIES, // extra proxy IPs/CIDRs
   allowMutatingTools: false,                  // opt in to tools that change state
 }));
 ```
@@ -608,8 +610,14 @@ export DEBUG_AGENT_ENABLED=false                     # or switch it off entirely
 With a key set, present it as `Authorization: Bearer <key>`, `X-API-Key: <key>`,
 or open the UI as `/agent?api_key=<key>` (the page then sends it as a Bearer
 header). CORS becomes same-origin only unless `DEBUG_AGENT_CORS_ORIGIN` names an
-explicit origin. `POST /api/chat` is rate-limited per client IP (first
-`X-Forwarded-For` hop when behind a proxy — only trust it behind one you control).
+explicit origin. `POST /api/chat` is rate-limited per client IP: forwarding
+headers are only trusted when the direct peer is loopback, private/link-local,
+or listed in `DEBUG_AGENT_TRUSTED_PROXIES`, and `X-Forwarded-For` is walked from
+right to left (skipping trusted proxies). If you deploy behind a public reverse
+proxy (CDN, cloud load balancer with a public source IP), you must add the
+proxy's CIDR/IP to `DEBUG_AGENT_TRUSTED_PROXIES`; otherwise `X-Forwarded-For` is
+ignored and all clients are counted as the same address and share one rate-limit
+budget.
 Oversized request bodies answer `413`, malformed JSON `400`; the agent is never
 mounted at all when `DEBUG_AGENT_ENABLED=false`. All of this is enforced the same
 way by the Express router, Fastify plugin, raw HTTP handler and Koa middleware.

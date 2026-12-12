@@ -37,6 +37,8 @@ export interface AgentConfigOptions {
   maxBodyBytes?: number;
   /** POST /api/chat requests per client IP per minute (429 beyond); 0 = unlimited. */
   rateLimitPerMinute?: number;
+  /** Extra trusted proxy IPs or CIDRs (DEBUG_AGENT_TRUSTED_PROXIES; loopback and private networks are trusted by default). */
+  trustedProxies?: string | string[];
   /** Enable tools that change state (trigger_gc, set_log_level, clear_cache, register_health_check, non-safe endpoint tests). Default false. */
   allowMutatingTools?: boolean;
   /** Seconds between flight-recorder samples (720 kept); 0 disables, otherwise clamped to 1..3600 (default 10). */
@@ -56,6 +58,8 @@ export class AgentConfig {
   maxHistoryMessages: number;
   maxBodyBytes: number;
   rateLimitPerMinute: number;
+  /** Extra trusted proxy IPs/CIDRs parsed from DEBUG_AGENT_TRUSTED_PROXIES or options. */
+  trustedProxies: string[];
   allowMutatingTools: boolean;
   /** Raw configured cadence; the recorder normalizes it (0 = disabled). */
   metricsIntervalSeconds: number;
@@ -235,6 +239,29 @@ export function createExpressRouter(config?: AgentConfigOptions): any;
 export function createFastifyPlugin(config?: AgentConfigOptions): any;
 export function createHttpHandler(config?: AgentConfigOptions): (req: any, res: any) => Promise<boolean>;
 export function createKoaMiddleware(config?: AgentConfigOptions): any;
+
+// ==================== Client IP & Trusted Proxies ====================
+
+export interface TrustedProxyList {
+  extraNets: Array<{ family: 4 | 6; bytes: Uint8Array; prefixLen: number }>;
+}
+
+/**
+ * Parse comma-separated proxy IPs or CIDRs once at startup into a reusable
+ * matcher for `resolveClientIP`. Invalid entries warn and are ignored.
+ */
+export function parseTrustedProxies(raw?: string | string[] | TrustedProxyList | null): TrustedProxyList;
+
+/**
+ * Resolve the client IP from the direct socket peer (`req.socket.remoteAddress`)
+ * and request headers (`X-Forwarded-For` only, walked right-to-left when the
+ * direct peer is a trusted proxy).
+ */
+export function resolveClientIP(
+  remoteAddress: string | null | undefined,
+  headers?: Record<string, string | string[] | undefined> | null,
+  trustedProxies?: TrustedProxyList | string | string[] | null
+): string;
 
 // ==================== Runtime Switch ====================
 

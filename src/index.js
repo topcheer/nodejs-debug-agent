@@ -9,6 +9,7 @@ const { ChatSession } = require('./chat-session');
 const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor, CompressionResult } = require('./context-compressor');
 const { createExpressRouter, createFastifyPlugin, createHttpHandler, createKoaMiddleware } = require('./middleware');
+const { resolveClientIP, parseTrustedProxies } = require('./client-ip');
 const { setEnabled, isEnabled } = require('./runtime-switch');
 const { recordRequest, beginRequest } = require('./inspectors/http-tracker');
 const { getHttpClientConfig, getDnsInfo } = require('./inspectors/http-client-config');
@@ -41,6 +42,9 @@ module.exports = {
   createFastifyPlugin,
   createHttpHandler,
   createKoaMiddleware,
+  // Client IP resolution (trusted-proxy aware; shared by rate limiting and callers).
+  resolveClientIP,
+  parseTrustedProxies,
   // Runtime switch: close or open the agent's gate while the process runs
   // (needs DEBUG_AGENT_RUNTIME_TOGGLE / AgentConfig.runtimeToggle; a hard-off
   // agent can never be switched on). setEnabled reports whether it had an effect.

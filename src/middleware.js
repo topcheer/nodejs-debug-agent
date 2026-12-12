@@ -30,11 +30,11 @@
  */
 
 const crypto = require('crypto');
-const net = require('net');
 const { AgentConfig } = require('./config');
 const { DebugEngine } = require('./engine');
 const { render } = require('./web/chat-page');
 const { allows: runtimeSwitchAllows, configureRuntimeSwitch } = require('./runtime-switch');
+const { resolveClientIP, parseTrustedProxies } = require('./client-ip');
 
 // Shared engine instance (lazy init)
 let _engine = null;
@@ -88,23 +88,11 @@ function isUnderBase(view, basePath) {
 }
 
 /**
- * clientIP prefers the first X-Forwarded-For hop (set by your proxy) and falls
- * back to the remote address. Spoofable when not behind a trusted proxy.
+ * Resolve the client IP for a normalized request view using the shared
+ * trusted-proxy resolver (`resolveClientIP`).
  */
-function clientIP(view) {
-  const xff = view.headers['x-forwarded-for'];
-  if (xff) {
-    const value = Array.isArray(xff) ? xff[0] : String(xff);
-    const i = value.indexOf(',');
-    return (i >= 0 ? value.slice(0, i) : value).trim();
-  }
-  const addr = String(view.remoteAddress || '');
-  if (!addr || net.isIP(addr)) return addr;
-  const v6 = addr.match(/^\[([^\]]+)\](?::\d+)?$/);
-  if (v6) return v6[1];
-  const i = addr.lastIndexOf(':');
-  if (i > 0 && net.isIP(addr.slice(0, i))) return addr.slice(0, i);
-  return addr;
+function clientIP(view, trustedProxies) {
+  return resolveClientIP(view.remoteAddress, view.headers, trustedProxies);
 }
 
 /**
@@ -141,6 +129,8 @@ class RequestGuard {
   constructor(cfg) {
     this.cfg = cfg;
     this.limiter = new RateLimiter(cfg.rateLimitPerMinute);
+    // Parse DEBUG_AGENT_TRUSTED_PROXIES once at mount/startup time (zero parsing on hot path).
+    this.trustedProxies = parseTrustedProxies(cfg.trustedProxies);
   }
 
   /**
@@ -188,8 +178,12 @@ class RequestGuard {
     return safeEqual(presented, apiKey);
   }
 
+  clientIP(view) {
+    return resolveClientIP(view.remoteAddress, view.headers, this.trustedProxies);
+  }
+
   allowChat(view) {
-    return this.limiter.allow(clientIP(view));
+    return this.limiter.allow(this.clientIP(view));
   }
 
   /** Rejected when the declared Content-Length already exceeds the cap. */
@@ -752,4 +746,6 @@ module.exports = {
   RequestGuard,
   RateLimiter,
   clientIP,
+  resolveClientIP,
+  parseTrustedProxies,
 };
