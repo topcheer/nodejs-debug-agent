@@ -111,6 +111,9 @@ const EXPECTED_ERROR_TOOLS = new Set([
   'get_mongoose_models', 'get_mongoose_connections', 'get_bull_queue_stats',
   'get_cache_keys', 'get_health_detail', 'evaluate_flag', 'test_endpoint', 'batch_test_endpoints',
   'compare_heap_snapshots', 'get_leak_candidates', 'compare_snapshots',
+  // In sorted order get_top_functions runs before start_cpu_profile / stop_cpu_profile:
+  // plain 'No CPU profile available. Run start_cpu_profile then stop_cpu_profile first.'
+  'get_top_functions',
   // Flight recorder: 'metric is required; one of: ...' for get_metric_history; both tools answer
   // 'metric history is disabled: DEBUG_AGENT_METRICS_INTERVAL_SECONDS=0' when the env disables it.
   'get_metric_history', 'get_metric_trends',

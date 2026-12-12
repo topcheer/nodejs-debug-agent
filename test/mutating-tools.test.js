@@ -289,17 +289,22 @@ async function main() {
     delete process.env.DEBUG_AGENT_ALLOW_MUTATING_TOOLS;
   });
 
-  test('DebugEngine applies the mutating flag from config (and the system prompt follows)', () => {
+  test('DebugEngine applies the mutating flag from config (and the tool schemas follow)', () => {
     const off = new DebugEngine(cfg());
     assert.strictEqual(mutatingToolsAllowed(), false, 'engine with allowMutatingTools=false left mutating tools on');
+    const offNames = schemaNames(off.tools.allSchemas());
     for (const n of MUTATING_BUILTINS) {
+      assert.ok(!offNames.has(n), `tool schemas advertise ${n} while mutating tools are off`);
       assert.ok(!off.systemPrompt.includes(n), `system prompt advertises ${n} while mutating tools are off`);
     }
-    assert.ok(off.systemPrompt.includes('get_heap_stats'));
+    assert.ok(offNames.has('get_heap_stats'));
+    assert.ok(!off.systemPrompt.includes('get_heap_stats'));
 
     const on = new DebugEngine(cfg(c => { c.allowMutatingTools = true; }));
     assert.strictEqual(mutatingToolsAllowed(), true, 'engine with allowMutatingTools=true did not enable mutating tools');
-    assert.ok(on.systemPrompt.includes('set_log_level'), 'system prompt lacks set_log_level after opt-in');
+    const onNames = schemaNames(on.tools.allSchemas());
+    assert.ok(onNames.has('set_log_level'), 'tool schemas lack set_log_level after opt-in');
+    assert.ok(!on.systemPrompt.includes('set_log_level'), 'system prompt should not duplicate tool names');
 
     setAllowMutatingTools(false);
   });

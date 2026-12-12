@@ -162,8 +162,10 @@ async function main() {
     assert.ok(prompt.includes('Node.js runtime debugging assistant'));
     assert.ok(prompt.includes('Your Capabilities'));
     assert.ok(prompt.includes('Workflow'));
-    assert.ok(prompt.includes('get_heap_stats'));
-    assert.ok(prompt.includes('get_process_info'));
+    assert.ok(prompt.includes('Memory & GC'));
+    assert.ok(prompt.includes('Process Info'));
+    assert.ok(!prompt.includes('get_heap_stats'));
+    assert.ok(!prompt.includes('get_process_info'));
   });
 
   // --- ContextCompressor ---

@@ -123,30 +123,35 @@ const CATEGORY_MAP = {
 class SystemPromptBuilder {
   constructor(toolRegistry) {
     this.registry = toolRegistry;
+    this._cachedSchemas = null;
+    this._cachedPrompt = null;
   }
 
   build() {
-    const categories = this._categorizeTools();
+    const schemas = this.registry.allSchemas();
+    if (this._cachedPrompt !== null && this._cachedSchemas === schemas) {
+      return this._cachedPrompt;
+    }
+
+    const categories = this._collectCategories(schemas);
 
     let sb = '';
     sb += 'You are an expert Node.js runtime debugging assistant.\n';
     sb += 'You are running INSIDE the developer\'s Node.js application and have direct access\n';
     sb += 'to its runtime state through diagnostic tools.\n\n';
     sb += '## Your Capabilities\n';
-    sb += 'You can call tools to inspect the live application. Here are ALL available tools,\n';
-    sb += 'grouped by category:\n\n';
-
-    for (const [category, tools] of Object.entries(categories)) {
-      sb += `**${category}**\n`;
-      for (const tool of tools) {
-        sb += `- \`${tool.name}\`: ${this._truncate(tool.description)}\n`;
-      }
-      sb += '\n';
+    if (categories.length > 0) {
+      sb += 'You have diagnostic tools provided in the tool definitions covering these categories: ';
+      sb += categories.join(', ');
+      sb += '.\n';
+      sb += 'Inspect the tool definitions for exact tool names, descriptions, and parameters.\n\n';
+    } else {
+      sb += 'Use any diagnostic tools provided in the tool definitions to inspect the live application.\n\n';
     }
 
     sb += '## Workflow\n';
     sb += '1. Understand the developer\'s problem description\n';
-    sb += '2. Proactively call the most relevant tools to gather diagnostic data — DO NOT just ask questions\n';
+    sb += '2. Proactively call the most relevant tools to gather diagnostic data - DO NOT just ask questions\n';
     sb += '3. Analyze the collected data to identify root causes\n';
     sb += '4. Provide clear, actionable solutions with data evidence\n\n';
     sb += '## Guidelines\n';
@@ -156,23 +161,17 @@ class SystemPromptBuilder {
     sb += '- When you find a problem, explain the root cause and give concrete fix suggestions\n';
     sb += '- You can call multiple tools in parallel if they are independent\n';
 
+    this._cachedSchemas = schemas;
+    this._cachedPrompt = sb;
     return sb;
   }
 
-  _categorizeTools() {
-    const categories = {};
-    const schemas = this.registry.allSchemas();
-
+  _collectCategories(schemas) {
+    const categorySet = new Set();
     for (const schema of schemas) {
-      const name = schema.function.name;
-      const desc = schema.function.description;
-      const category = this._extractCategory(name);
-
-      if (!categories[category]) categories[category] = [];
-      categories[category].push({ name, description: desc });
+      categorySet.add(this._extractCategory(schema.function.name));
     }
-
-    return categories;
+    return Array.from(categorySet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
 
   _extractCategory(toolName) {
@@ -198,15 +197,6 @@ class SystemPromptBuilder {
       if (lower.includes(key)) return cat;
     }
     return 'Other Tools';
-  }
-
-  _truncate(desc) {
-    if (!desc) return '';
-    const period = desc.indexOf('.');
-    if (period > 0 && period < 150) {
-      return desc.substring(0, period + 1);
-    }
-    return desc.length > 120 ? desc.substring(0, 117) + '...' : desc;
   }
 }
 

@@ -84,10 +84,20 @@ class ToolRegistry {
   constructor() {
     this.tools = new Map();
     this.allowMutating = false;
+    this._schemasCache = null;
+    this._schemasCacheSize = -1;
+    this._schemasCacheAllowMutating = null;
+  }
+
+  _invalidateCache() {
+    this._schemasCache = null;
+    this._schemasCacheSize = -1;
+    this._schemasCacheAllowMutating = null;
   }
 
   register(tool) {
     this.tools.set(tool.name, tool);
+    this._invalidateCache();
   }
 
   get(name) {
@@ -96,7 +106,11 @@ class ToolRegistry {
 
   /** Toggle mutating tools for this registry (default off). */
   setAllowMutatingTools(allowed) {
-    this.allowMutating = !!allowed;
+    const next = !!allowed;
+    if (this.allowMutating !== next) {
+      this.allowMutating = next;
+      this._invalidateCache();
+    }
   }
 
   /** Report whether mutating tools are currently enabled. */
@@ -104,15 +118,30 @@ class ToolRegistry {
     return this.allowMutating;
   }
 
-  // Schemas for all tools the LLM may call: mutating tools are omitted while
-  // they are disabled. names() still lists every registered tool.
+  // Schemas for all tools the LLM may call: sorted by tool name for a stable
+  // request prefix and cached until the registry changes. Mutating tools are
+  // omitted while disabled. names() still lists every registered tool.
   allSchemas() {
     const allowed = this.allowMutating;
-    const schemas = [];
+    if (
+      this._schemasCache !== null &&
+      this._schemasCacheSize === this.tools.size &&
+      this._schemasCacheAllowMutating === allowed
+    ) {
+      return this._schemasCache;
+    }
+
+    const entries = [];
     for (const t of this.tools.values()) {
       if (t.mutating && !allowed) continue;
-      schemas.push(t.schema());
+      entries.push(t);
     }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    const schemas = entries.map((t) => t.schema());
+    this._schemasCache = schemas;
+    this._schemasCacheSize = this.tools.size;
+    this._schemasCacheAllowMutating = allowed;
     return schemas;
   }
 

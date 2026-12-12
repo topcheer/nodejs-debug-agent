@@ -18,8 +18,8 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 const {
-  AgentConfig, DebugEngine, ChatSession, ToolDefinition, ToolRegistry,
-  createHttpHandler, createExpressRouter, setEnabled, isEnabled, registry,
+  AgentConfig, DebugEngine, ChatSession, ToolDefinition, ToolRegistry, SystemPromptBuilder,
+  createHttpHandler, createExpressRouter, setEnabled, isEnabled, registry, setAllowMutatingTools,
 } = require('../src');
 const { RequestGuard, RateLimiter, clientIP } = require('../src/middleware');
 const runtimeSwitch = require('../src/runtime-switch');
@@ -1245,6 +1245,197 @@ async function main() {
       fakeWs.emit('close');
       wsServers.delete(serverName);
     }
+  });
+
+  // ==================== M2: stable tool order, prompt deduplication, caching ====================
+
+  test('tool registry: allSchemas() returns tools sorted by name regardless of registration order', () => {
+    const regA = new ToolRegistry();
+    const regB = new ToolRegistry();
+    const defs = [
+      new ToolDefinition('zeta_tool', 'Zeta tool.', async () => ({})),
+      new ToolDefinition('alpha_tool', 'Alpha tool.', async () => ({})),
+      new ToolDefinition('mid_tool', 'Mid tool.', async () => ({})),
+      new ToolDefinition('beta_tool', 'Beta tool.', async () => ({})),
+    ];
+    for (const d of defs) regA.register(d);
+    for (const d of [...defs].reverse()) regB.register(d);
+
+    const namesA = regA.allSchemas().map((s) => s.function.name);
+    const namesB = regB.allSchemas().map((s) => s.function.name);
+    assert.deepStrictEqual(namesA, ['alpha_tool', 'beta_tool', 'mid_tool', 'zeta_tool']);
+    assert.deepStrictEqual(namesB, namesA);
+    assert.strictEqual(JSON.stringify(regA.allSchemas()), JSON.stringify(regB.allSchemas()));
+
+    // Global registry must also be strictly sorted by tool name
+    const globalNames = registry.allSchemas().map((s) => s.function.name);
+    const sortedGlobal = [...globalNames].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    assert.deepStrictEqual(globalNames, sortedGlobal, 'global registry.allSchemas() is not sorted by name');
+  });
+
+  await asyncTest('engine & cache: consecutive requests reuse byte-identical tool schemas and system prompt', async () => {
+    const s1 = registry.allSchemas();
+    const s2 = registry.allSchemas();
+    assert.strictEqual(s1, s2, 'registry.allSchemas() should return cached array when unchanged');
+
+    const builder = new SystemPromptBuilder(registry);
+    const p1 = builder.build();
+    const p2 = builder.build();
+    assert.strictEqual(p1, p2, 'SystemPromptBuilder.build() should return cached prompt when unchanged');
+
+    const cfg = hardeningConfig((c) => {
+      c.apiKey = 'test-key';
+      c.llm.maxToolRounds = 5;
+    });
+    const engine = new DebugEngine(cfg);
+
+    let allSchemasCalls = 0;
+    const origAllSchemas = engine.tools.allSchemas.bind(engine.tools);
+    engine.tools.allSchemas = () => {
+      allSchemasCalls++;
+      return origAllSchemas();
+    };
+
+    const captured = [];
+    let callNum = 0;
+    engine.llm.chatCompletionStreamRaw = (req, handler) => {
+      captured.push({
+        systemPrompt: req.messages[0].content,
+        toolsRef: req.tools,
+        toolsJson: JSON.stringify(req.tools),
+      });
+      const n = callNum++;
+      setImmediate(() => {
+        if (n === 0 || n === 1) {
+          handler.onComplete([
+            { id: `m2_call_${n}`, type: 'function', function: { name: 'get_uptime', arguments: '{}' } },
+          ], 'tool_calls', null);
+        } else {
+          handler.onContent('ok');
+          handler.onComplete([], 'stop', null);
+        }
+      });
+    };
+
+    const noopCb = {
+      onContent: () => {},
+      onToolStart: () => {},
+      onToolResult: () => {},
+      onContextCompressed: () => {},
+      onComplete: () => {},
+      onError: (e) => { throw new Error(`unexpected engine error: ${e}`); },
+    };
+
+    try {
+      await engine.chat('first turn', 'm2-cache-session', noopCb);
+      const callsAfterFirstTurn = allSchemasCalls;
+      // Inside a 3-round turn, _runToolLoop must fetch schemas outside the round loop (not once per round).
+      // Note: SystemPromptBuilder.build() also calls allSchemas() once when reading engine.systemPrompt.
+      assert.ok(callsAfterFirstTurn <= 2,
+        `allSchemas() should be hoisted out of the round loop, got ${callsAfterFirstTurn} calls for a 3-round turn`);
+
+      // Second consecutive request on the same engine
+      callNum = 2; // answer directly
+      await engine.chat('second turn', 'm2-cache-session', noopCb);
+
+      assert.strictEqual(captured.length, 4);
+      for (let i = 1; i < captured.length; i++) {
+        assert.strictEqual(captured[i].systemPrompt, captured[0].systemPrompt,
+          `systemPrompt drifted between request 0 and ${i}`);
+        assert.strictEqual(captured[i].toolsJson, captured[0].toolsJson,
+          `tools JSON drifted between request 0 and ${i}`);
+        assert.strictEqual(captured[i].toolsRef, captured[0].toolsRef,
+          `tools array reference was not reused between request 0 and ${i}`);
+      }
+    } finally {
+      delete engine.tools.allSchemas;
+    }
+  });
+
+  test('system prompt: omits all individual tool names and lists sorted categories only', () => {
+    const prevMut = registry.mutatingToolsAllowed();
+    try {
+      for (const allowMut of [false, true]) {
+        setAllowMutatingTools(allowMut);
+        const prompt = new SystemPromptBuilder(registry).build();
+        for (const name of registry.names()) {
+          assert.ok(!prompt.includes(name),
+            `system prompt (allowMutating=${allowMut}) must not include tool name "${name}"`);
+        }
+        assert.ok(prompt.includes('Memory & GC'), 'system prompt should list category names');
+        assert.ok(prompt.includes('Process Info'), 'system prompt should list category names');
+      }
+
+      // Category order is sorted and independent of tool registration order
+      const regA = new ToolRegistry();
+      const regB = new ToolRegistry();
+      const defs = [
+        new ToolDefinition('get_redis_probe', 'Redis probe.', async () => ({})),
+        new ToolDefinition('get_cache_probe', 'Cache probe.', async () => ({})),
+        new ToolDefinition('get_heap_probe', 'Heap probe.', async () => ({})),
+      ];
+      for (const d of defs) regA.register(d);
+      for (const d of [...defs].reverse()) regB.register(d);
+
+      const promptA = new SystemPromptBuilder(regA).build();
+      const promptB = new SystemPromptBuilder(regB).build();
+      assert.strictEqual(promptA, promptB, 'system prompt must be byte-identical regardless of registration order');
+      assert.ok(promptA.includes('Cache, Memory & GC, Redis'),
+        `expected sorted category list in prompt, got:\n${promptA}`);
+      for (const d of defs) {
+        assert.ok(!promptA.includes(d.name), `prompt must not contain tool name ${d.name}`);
+      }
+    } finally {
+      setAllowMutatingTools(prevMut);
+    }
+  });
+
+  test('cache invalidation: registering a new tool and toggling mutating tools update schemas and system prompt', () => {
+    const reg = new ToolRegistry();
+    reg.register(new ToolDefinition('get_heap_probe', 'Heap probe.', async () => ({})));
+    const builder = new SystemPromptBuilder(reg);
+
+    const s1 = reg.allSchemas();
+    const p1 = builder.build();
+    assert.strictEqual(reg.allSchemas(), s1, 'cache hit expected before mutation');
+    assert.strictEqual(builder.build(), p1, 'prompt cache hit expected before mutation');
+    assert.ok(!p1.includes('Redis'));
+
+    // Registering a new tool invalidates both schema and prompt caches
+    reg.register(new ToolDefinition('get_redis_probe', 'Redis probe.', async () => ({})));
+    const s2 = reg.allSchemas();
+    const p2 = builder.build();
+    assert.notStrictEqual(s2, s1, 'schema cache must invalidate on register()');
+    assert.deepStrictEqual(s2.map((s) => s.function.name), ['get_heap_probe', 'get_redis_probe']);
+    assert.notStrictEqual(p2, p1, 'prompt cache must invalidate when new category is added');
+    assert.ok(p2.includes('Memory & GC, Redis'));
+
+    // Registering a mutating tool while disabled keeps it hidden, then toggling exposes and hides it
+    reg.register(new ToolDefinition('reset_cluster_probe', 'Mutating cluster probe.', async () => ({}), {}, true));
+    const sHidden = reg.allSchemas();
+    const pHidden = builder.build();
+    assert.deepStrictEqual(sHidden.map((s) => s.function.name), ['get_heap_probe', 'get_redis_probe']);
+    assert.ok(!pHidden.includes('Cluster'));
+
+    reg.setAllowMutatingTools(true);
+    const sShown = reg.allSchemas();
+    const pShown = builder.build();
+    assert.notStrictEqual(sShown, sHidden, 'schema cache must invalidate when mutating toggle turns on');
+    assert.deepStrictEqual(sShown.map((s) => s.function.name), ['get_heap_probe', 'get_redis_probe', 'reset_cluster_probe']);
+    assert.ok(pShown.includes('Cluster, Memory & GC, Redis'));
+
+    // Same-value toggle should not churn cache
+    reg.setAllowMutatingTools(true);
+    assert.strictEqual(reg.allSchemas(), sShown);
+    assert.strictEqual(builder.build(), pShown);
+
+    // Turning mutating back off invalidates cache and removes mutating tool + category
+    reg.setAllowMutatingTools(false);
+    const sOff = reg.allSchemas();
+    const pOff = builder.build();
+    assert.notStrictEqual(sOff, sShown, 'schema cache must invalidate when mutating toggle turns off');
+    assert.deepStrictEqual(sOff.map((s) => s.function.name), ['get_heap_probe', 'get_redis_probe']);
+    assert.ok(!pOff.includes('Cluster'));
   });
 
   // --- Summary ---

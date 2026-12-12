@@ -56,9 +56,10 @@ class DebugEngine {
     setAllowMutatingTools(!!config.allowMutatingTools);
     warnIfUnauthenticated(config);
 
-    /** Builds system prompt dynamically from registered tools. */
-    this.promptBuilder = new SystemPromptBuilder(registry);
-    this.systemPrompt = this.promptBuilder.build();
+    /** Builds and caches the system prompt dynamically from registered tools. */
+    this.promptBuilder = new SystemPromptBuilder(this.tools);
+    // Warm the cache on construction.
+    this.promptBuilder.build();
 
     /** Compresses context when token count exceeds the limit. */
     this.contextCompressor = new ContextCompressor(
@@ -68,6 +69,11 @@ class DebugEngine {
       config.llm.contextWindowTokens,
       3
     );
+  }
+
+  /** Current cached system prompt (automatically refreshes if the registry changes). */
+  get systemPrompt() {
+    return this.promptBuilder.build();
   }
 
   /**
@@ -146,6 +152,8 @@ class DebugEngine {
   async _runToolLoop(session, callback) {
     const maxRounds = this.config.llm.maxToolRounds;
     const llmConfig = this.config.llm;
+    const systemPrompt = this.systemPrompt;
+    const tools = this.tools.allSchemas();
 
     for (let round = 0; round < maxRounds; round++) {
       // ── Check if context compression is needed ──
@@ -167,10 +175,10 @@ class DebugEngine {
         maxTokens: llmConfig.maxTokens,
         toolChoice: 'auto',
         messages: [
-          { role: 'system', content: this.systemPrompt },
+          { role: 'system', content: systemPrompt },
           ...session.messages,
         ],
-        tools: this.tools.allSchemas(),
+        tools,
       };
 
       // ── Stream the response ──
@@ -260,7 +268,7 @@ class DebugEngine {
       maxTokens: llmConfig.maxTokens,
       toolChoice: 'none',
       messages: [
-        { role: 'system', content: this.systemPrompt },
+        { role: 'system', content: systemPrompt },
         ...session.messages,
         {
           role: 'system',
