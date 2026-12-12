@@ -390,7 +390,7 @@ connections".
 |------|-------------|
 | `get_config_snapshot` | All registered config values (sensitive keys masked) |
 | `get_config_sources` | Config source hierarchy (env, file, defaults) with effective values |
-| `get_env_vars` | Get process.env environment variables with optional prefix filter. Sensitive values (password, secret, token, api_key, etc.) are automatically masked as "***". |
+| `get_env_vars` | Get process.env environment variables with optional prefix filter. Sensitive keys and secret value patterns are automatically masked as `"[REDACTED]"`. |
 
 ### Feature Flags Inspector
 | Tool | Description |
@@ -470,8 +470,8 @@ connections".
 | Tool | Description |
 |------|-------------|
 | `get_auth_config` | List registered authentication configurations (passport strategies, JWT config, session settings, CORS config). Also auto-discovers passport strategies from require.cache. |
-| `get_active_sessions` | List active sessions from registered session stores (express-session, cookie-session). Returns session ID, user info, creation time, and expiry. |
-| `get_api_keys` | List registered API keys (masked) for debugging auth issues. Keys are masked for security, showing only first 4 and last 4 characters. |
+| `get_active_sessions` | List active sessions from registered session stores (express-session, cookie-session). Returns hashed session ID (first 8 hex chars of SHA-256), user info, creation time, and expiry. |
+| `get_api_keys` | List registered API keys (masked as `"[REDACTED]"`) for debugging auth issues. |
 
 ### WebSocket Inspector
 | Tool | Description |

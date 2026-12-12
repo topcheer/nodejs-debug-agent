@@ -24,6 +24,7 @@ const { ChatSession } = require('./chat-session');
 const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor } = require('./context-compressor');
 const { startMetricSampler } = require('./inspectors/metric-history');
+const { redactValue, redactString } = require('./redactor');
 
 // The unauthenticated warning is emitted once per process, never per engine.
 // The built-in logging inspector wraps console.error on load, so this must
@@ -90,7 +91,7 @@ class DebugEngine {
 
       await this._runToolLoop(session, callback);
     } catch (e) {
-      callback.onError('Internal error: ' + e.message);
+      callback.onError('Internal error: ' + redactString(e && e.message ? e.message : String(e)));
     }
   }
 
@@ -237,8 +238,9 @@ class DebugEngine {
         callback.onToolStart(toolName, tc.function.arguments);
 
         try {
-          const result = await this.tools.execute(toolName, args);
-          const resultStr = JSON.stringify(result);
+          const rawResult = await this.tools.execute(toolName, args);
+          const safeResult = redactValue(rawResult);
+          const resultStr = JSON.stringify(safeResult);
           callback.onToolResult(toolName, resultStr);
 
           // Add tool result to conversation
@@ -248,7 +250,7 @@ class DebugEngine {
             content: resultStr.slice(0, 12000),
           });
         } catch (e) {
-          const errorResult = JSON.stringify({ error: e.message });
+          const errorResult = JSON.stringify({ error: redactString(e && e.message ? e.message : String(e)) });
           callback.onToolResult(toolName, errorResult);
           session.addMessage({
             role: 'tool',

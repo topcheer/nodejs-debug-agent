@@ -6,6 +6,7 @@ const {
   mutatingToolsAllowed,
   mutatingDisabledError,
 } = require('../tool-registry');
+const { redactString, redactValue } = require('../redactor');
 
 // --- Registry of routes tested and their base URL ---
 const testedRoutes = new Set(); // 'METHOD /path'
@@ -259,19 +260,19 @@ debugTool('test_endpoint', 'Make an HTTP request to your own application and ret
       return {
         status: response.status,
         status_text: response.statusText,
-        headers: responseHeaders,
-        body: responseBody,
+        headers: redactValue(responseHeaders),
+        body: redactValue(responseBody),
         duration_ms,
-        url,
+        url: redactString(url),
         method: httpMethod,
       };
     } catch (e) {
       return {
-        error: e.message,
-        url,
+        error: redactString(e.message),
+        url: redactString(url),
         method: httpMethod,
         duration_ms: Date.now() - start,
-        hint: `Ensure the app is running and listening on ${baseUrl}.`,
+        hint: `Ensure the app is running and listening on ${redactString(baseUrl)}.`,
       };
     }
   }
@@ -292,7 +293,7 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
 
     for (let i = 0; i < tests.length; i++) {
       const test = tests[i];
-      const testResult = { index: i, test };
+      const testResult = { index: i, test: redactValue(test) };
 
       try {
         const httpMethod = (test.method || 'GET').toUpperCase();
@@ -349,10 +350,10 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
         if (passed) passCount++; else failCount++;
 
         testResult.method = httpMethod;
-        testResult.path = test.path;
+        testResult.path = typeof test.path === 'string' ? redactString(test.path) : test.path;
         testResult.status = status;
         testResult.duration_ms = duration_ms;
-        testResult.body = body;
+        testResult.body = redactValue(body);
         testResult.expected_status = expected;
         testResult.passed = passed;
         if (!passed) {
@@ -360,11 +361,12 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
         }
       } catch (e) {
         failCount++;
+        const safeErr = redactString(e.message);
         testResult.method = (test.method || 'GET').toUpperCase();
-        testResult.path = test.path;
-        testResult.error = e.message;
+        testResult.path = typeof test.path === 'string' ? redactString(test.path) : test.path;
+        testResult.error = safeErr;
         testResult.passed = false;
-        testResult.failure_reason = e.message;
+        testResult.failure_reason = safeErr;
       }
 
       results.push(testResult);

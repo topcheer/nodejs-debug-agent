@@ -1154,7 +1154,7 @@ async function main() {
       assert.ok(!('show_sensitive' in props), `${toolName} schema must not expose show_sensitive`);
     }
 
-    const cfgName = 'm1_secret_test_cfg';
+    const cfgName = 'm1_app_test_cfg';
     const prevSecret = process.env.M1_TEST_API_SECRET;
     const prevHost = process.env.M1_TEST_PUBLIC_HOST;
     process.env.M1_TEST_API_SECRET = 'super-secret-env-token-999';
@@ -1172,22 +1172,22 @@ async function main() {
         show_sensitive: true,
       });
       assert.strictEqual(single.values.host, 'localhost');
-      assert.strictEqual(single.values.db_password, '***');
-      assert.strictEqual(single.values.nested.api_key, '***');
+      assert.strictEqual(single.values.db_password, '[REDACTED]');
+      assert.strictEqual(single.values.nested.api_key, '[REDACTED]');
       assert.strictEqual(single.values.nested.region, 'us-east-1');
       assert.ok(!JSON.stringify(single).includes('super-secret-db-pass'));
       assert.ok(!JSON.stringify(single).includes('sk-secret-key-123'));
 
       const all = await registry.execute('get_config_snapshot', { show_sensitive: true });
-      assert.strictEqual(all.configs[cfgName].db_password, '***');
-      assert.strictEqual(all.configs[cfgName].nested.api_key, '***');
+      assert.strictEqual(all.configs[cfgName].db_password, '[REDACTED]');
+      assert.strictEqual(all.configs[cfgName].nested.api_key, '[REDACTED]');
       assert.ok(!JSON.stringify(all).includes('super-secret-db-pass'));
 
       const envRes = await registry.execute('get_env_vars', {
         prefix: 'M1_TEST_',
         show_sensitive: true,
       });
-      assert.strictEqual(envRes.variables.M1_TEST_API_SECRET, '***');
+      assert.strictEqual(envRes.variables.M1_TEST_API_SECRET, '[REDACTED]');
       assert.strictEqual(envRes.variables.M1_TEST_PUBLIC_HOST, '127.0.0.1');
       assert.strictEqual(envRes.masked_count, 1);
       assert.ok(!JSON.stringify(envRes).includes('super-secret-env-token-999'));

@@ -1,6 +1,13 @@
 'use strict';
 
 const { debugTool } = require('../tool-registry');
+const {
+  REDACTED,
+  redactValue,
+  hashSessionId,
+  markSafeHashedKeys,
+  markSafeContainerKeys,
+} = require('../redactor');
 
 // Registry of auth configurations, session stores, and API keys
 const authConfigs = new Map();
@@ -32,15 +39,6 @@ function registerSessionStore(name, store) {
  */
 function registerApiKey(name, keyInfo) {
   apiKeys.set(name, keyInfo);
-}
-
-/**
- * Mask an API key for safe display: show first 4 and last 4 chars.
- */
-function maskKey(key) {
-  if (!key || typeof key !== 'string') return '****';
-  if (key.length <= 8) return key.slice(0, 2) + '****';
-  return key.slice(0, 4) + '...' + key.slice(-4);
 }
 
 // ── get_auth_config ───────────────────────────────────────────────
@@ -93,25 +91,14 @@ debugTool('get_auth_config', 'List registered authentication configurations (pas
 );
 
 /**
- * Sanitize a config object for display, masking secrets.
+ * Sanitize a config object recursively (including nested arrays and value patterns).
  */
 function sanitizeConfig(name, config) {
-  if (!config || typeof config !== 'object') return config;
-  const result = {};
-  for (const [key, value] of Object.entries(config)) {
-    if (typeof key === 'string' && /secret|password|token|key|private/i.test(key)) {
-      result[key] = maskKey(String(value));
-    } else if (value && typeof value === 'object' && !Array.isArray(value)) {
-      result[key] = sanitizeConfig(key, value);
-    } else {
-      result[key] = value;
-    }
-  }
-  return result;
+  return redactValue(config);
 }
 
 // ── get_active_sessions ───────────────────────────────────────────
-debugTool('get_active_sessions', 'List active sessions from registered session stores (express-session, cookie-session). Returns session ID, user info, creation time, and expiry.', {
+debugTool('get_active_sessions', 'List active sessions from registered session stores (express-session, cookie-session). Returns hashed session ID (first 8 hex chars of SHA-256), user info, creation time, and expiry.', {
   store_name: { type: 'string', description: 'Specific session store name. If omitted, queries all registered stores.', required: false },
 })(
   async function getActiveSessions({ store_name }) {
@@ -187,9 +174,9 @@ function parseSessionEntry(sid, data) {
     try { parsed = JSON.parse(data); } catch {}
   }
 
-  return {
-    session_id: sid,
-    user: parsed?.user || parsed?.userId || parsed?.passport?.user || null,
+  const entry = {
+    session_id: hashSessionId(sid),
+    user: redactValue(parsed?.user || parsed?.userId || parsed?.passport?.user || null),
     created_at: parsed?.createdAt || parsed?.cookie?.originalMaxAge ? new Date(Date.now() - (parsed?.cookie?.originalMaxAge || 0)).toISOString() : null,
     expires_at: parsed?.cookie?.expires || parsed?.expires || null,
     cookie: parsed?.cookie ? {
@@ -199,10 +186,14 @@ function parseSessionEntry(sid, data) {
       max_age: parsed.cookie.maxAge || null,
     } : null,
   };
+
+  markSafeHashedKeys(entry, ['session_id']);
+  markSafeContainerKeys(entry, ['cookie']);
+  return entry;
 }
 
 // ── get_api_keys ──────────────────────────────────────────────────
-debugTool('get_api_keys', 'List registered API keys (masked) for debugging auth issues. Keys are masked for security, showing only first 4 and last 4 characters.', {})(
+debugTool('get_api_keys', 'List registered API keys (masked as "[REDACTED]") for debugging auth issues.', {})(
   async function getApiKeys() {
     if (apiKeys.size === 0) {
       return { status: 'No API keys registered. Call registerApiKey(name, keyInfo) first.' };
@@ -212,13 +203,13 @@ debugTool('get_api_keys', 'List registered API keys (masked) for debugging auth 
     for (const [name, info] of apiKeys) {
       keys.push({
         name,
-        key: maskKey(info.key),
+        key: REDACTED,
         scope: info.scope || 'default',
         permissions: info.permissions || [],
       });
     }
 
-    return { key_count: keys.length, api_keys: keys };
+    return markSafeContainerKeys({ key_count: keys.length, api_keys: keys }, ['api_keys']);
   }
 );
 

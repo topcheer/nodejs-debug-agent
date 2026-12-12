@@ -1,6 +1,7 @@
 'use strict';
 
 const { debugTool } = require('../tool-registry');
+const { redactString, redactValue } = require('../redactor');
 
 // Ring buffer for captured errors
 const errorBuffer = [];
@@ -124,7 +125,7 @@ debugTool('get_recent_errors', 'List recent uncaught exceptions and errors captu
       max_buffer: MAX_ERRORS,
       returned: errors.length,
       filter: source ? { source } : null,
-      errors,
+      errors: redactValue(errors),
     };
   }
 );
@@ -189,8 +190,8 @@ debugTool('get_error_patterns', 'Group captured errors into patterns by message 
     const patterns = new Map();
 
     for (const error of errorBuffer) {
-      // Create a signature from the error message (normalize variable parts)
-      const normalized = normalizeMessage(error.message);
+      // Create a signature from the redacted error message (normalize variable parts)
+      const normalized = normalizeMessage(redactString(error.message));
       const signature = `${error.name}:${normalized}`;
 
       if (!patterns.has(signature)) {
@@ -202,7 +203,7 @@ debugTool('get_error_patterns', 'Group captured errors into patterns by message 
           first_seen: error.timestamp,
           last_seen: error.timestamp,
           sources: new Set(),
-          sample_stack: error.stack,
+          sample_stack: error.stack ? redactString(error.stack) : null,
         });
       }
 

@@ -1,5 +1,7 @@
 'use strict';
 
+const { redactValue, redactString } = require('./redactor');
+
 /**
  * Global tool registry. Tools are registered via `debugTool()` decorator,
  * or `debugMutatingTool()` for tools that change runtime state.
@@ -152,9 +154,10 @@ class ToolRegistry {
       return { error: mutatingDisabledError(name) };
     }
     try {
-      return await tool.execute(args);
+      const result = await tool.execute(args);
+      return redactValue(result);
     } catch (e) {
-      return { error: e.message };
+      return { error: redactString(e && e.message ? e.message : String(e)) };
     }
   }
 

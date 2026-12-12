@@ -1,47 +1,40 @@
 'use strict';
 
 const { debugTool } = require('../tool-registry');
+const { REDACTED, isSensitiveKey, redactString, redactValue } = require('../redactor');
 
 // --- Registry of config sources ---
 const configs = new Map();
 const configSources = new Map(); // name -> { key: { value, source } }
 
-// Regex for sensitive keys
-const SENSITIVE_KEY_RE = /password|secret|token|api.?key|private.?key|credential/i;
+// Kept exported for backward compatibility; masking uses the unified redactor.
+const SENSITIVE_KEY_RE = /password|passwd|pwd|secret|token|api.?key|access.?key|private.?key|signing.?key|encryption.?key|credential|authorization|cookie|session.?id|jwt|bearer|dsn|connection.?string|account.?key|shared.?access.?key/i;
 
 /**
- * Mask sensitive values. If the key matches sensitive pattern, return '***'.
+ * Mask sensitive values using the unified M3 redactor.
  * @param {string} key - The config key
  * @param {*} value - The config value
  * @returns {*} masked value or original
  */
 function maskIfSensitive(key, value) {
-  if (SENSITIVE_KEY_RE.test(key)) {
-    return '***';
+  if (isSensitiveKey(key)) {
+    if (value === null || value === undefined || typeof value === 'boolean') {
+      return value;
+    }
+    return REDACTED;
+  }
+  if (typeof value === 'string') {
+    return redactString(value);
   }
   return value;
 }
 
 /**
  * Recursively mask sensitive values in a config object.
- * Returns a shallow copy with sensitive values replaced.
+ * Returns a redacted copy without mutating the original.
  */
 function maskConfigObject(obj) {
-  if (obj === null || typeof obj !== 'object') return obj;
-
-  if (Array.isArray(obj)) {
-    return obj.map((v, i) => maskConfigObject(v));
-  }
-
-  const masked = {};
-  for (const [key, value] of Object.entries(obj)) {
-    if (value !== null && typeof value === 'object') {
-      masked[key] = maskConfigObject(value);
-    } else {
-      masked[key] = maskIfSensitive(key, value);
-    }
-  }
-  return masked;
+  return redactValue(obj);
 }
 
 /**
@@ -67,7 +60,7 @@ function setConfigSources(name, sources) {
 }
 
 // ── get_config_snapshot ─────────────────────────────────────────
-debugTool('get_config_snapshot', 'Get all registered config values with automatic masking of sensitive keys (password, secret, token, api_key, private_key, credential). Sensitive values are replaced with "***".', {
+debugTool('get_config_snapshot', 'Get all registered config values with automatic masking of sensitive keys and secret value patterns. Sensitive values are replaced with "[REDACTED]".', {
   config_name: { type: 'string', description: 'Specific config name to inspect. If omitted, returns all registered configs.', required: false },
 })(
   async function getConfigSnapshot({ config_name }) {
@@ -95,13 +88,13 @@ debugTool('get_config_snapshot', 'Get all registered config values with automati
     return {
       config_count: configs.size,
       configs: all,
-      note: 'Sensitive keys matching /password|secret|token|api.?key|private.?key|credential/i are masked as "***"',
+      note: 'Sensitive keys and secret value patterns are masked as "[REDACTED]"',
     };
   }
 );
 
 // ── get_env_vars ────────────────────────────────────────────────
-debugTool('get_env_vars', 'Get process.env environment variables with optional prefix filter. Sensitive values (password, secret, token, api_key, etc.) are automatically masked as "***".', {
+debugTool('get_env_vars', 'Get process.env environment variables with optional prefix filter. Sensitive keys and secret value patterns are automatically masked as "[REDACTED]".', {
   prefix: { type: 'string', description: 'Only return env vars starting with this prefix (e.g. "REDIS", "DATABASE"). Case-insensitive.', required: false },
 })(
   async function getEnvVars({ prefix }) {
@@ -115,9 +108,13 @@ debugTool('get_env_vars', 'Get process.env environment variables with optional p
       }
       total++;
 
-      if (SENSITIVE_KEY_RE.test(key)) {
-        vars[key] = '***';
+      if (isSensitiveKey(key)) {
+        vars[key] = REDACTED;
         masked++;
+      } else if (typeof value === 'string') {
+        const safe = redactString(value);
+        vars[key] = safe;
+        if (safe !== value) masked++;
       } else {
         vars[key] = value;
       }

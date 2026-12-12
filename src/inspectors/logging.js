@@ -1,6 +1,7 @@
 'use strict';
 
 const { debugTool, debugMutatingTool } = require('../tool-registry');
+const { redactValue } = require('../redactor');
 
 // --- In-memory ring buffer for captured logs ---
 const MAX_LOGS = 100;
@@ -133,7 +134,7 @@ debugTool('get_log_buffer', 'Return recent log entries from the built-in ring bu
     return {
       total_captured: logBuffer.length,
       returned: entries.length,
-      entries,
+      entries: redactValue(entries),
     };
   }
 );

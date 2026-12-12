@@ -1,6 +1,7 @@
 'use strict';
 
 const { debugTool, debugMutatingTool } = require('../tool-registry');
+const { redactString } = require('../redactor');
 
 // --- Registered caches ---
 const caches = new Map();
@@ -152,7 +153,7 @@ debugTool('get_cache_keys', 'List keys from a registered cache with optional pre
     if (!cache) {
       return { error: `No cache registered with name: ${cache_name}` };
     }
-    const keys = getCacheKeysInternal(cache, prefix);
+    const keys = getCacheKeysInternal(cache, prefix).map((k) => redactString(k));
     return {
       cache_name,
       key_count: keys.length,

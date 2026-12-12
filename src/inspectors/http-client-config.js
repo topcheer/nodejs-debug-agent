@@ -21,6 +21,7 @@ const fs = require('fs');
 const dns = require('dns');
 const { performance } = require('perf_hooks');
 const { debugTool } = require('../tool-registry');
+const { redactString } = require('../redactor');
 
 // fetch() is undici; these defaults are documented, not introspectable from userland.
 const FETCH_HEADERS_TIMEOUT_MS = 300000;
@@ -98,8 +99,10 @@ function proxyConfig(env, httpDefaults, httpsDefaults) {
   const envMode = isProxyEnv(httpEnv) || isProxyEnv(httpsEnv);
 
   if (envMode) {
-    const httpProxy = pick(httpEnv, 'HTTP_PROXY', 'http_proxy') || pick(httpsEnv, 'HTTP_PROXY', 'http_proxy');
-    const httpsProxy = pick(httpsEnv, 'HTTPS_PROXY', 'https_proxy') || pick(httpEnv, 'HTTPS_PROXY', 'https_proxy');
+    const rawHttpProxy = pick(httpEnv, 'HTTP_PROXY', 'http_proxy') || pick(httpsEnv, 'HTTP_PROXY', 'http_proxy');
+    const rawHttpsProxy = pick(httpsEnv, 'HTTPS_PROXY', 'https_proxy') || pick(httpEnv, 'HTTPS_PROXY', 'https_proxy');
+    const httpProxy = rawHttpProxy ? redactString(rawHttpProxy) : null;
+    const httpsProxy = rawHttpsProxy ? redactString(rawHttpsProxy) : null;
     const noProxy = pick(httpEnv, 'NO_PROXY', 'no_proxy') || pick(httpsEnv, 'NO_PROXY', 'no_proxy');
     // Without an HTTP(S)_PROXY value parseProxyConfigFromEnv yields no proxy.
     const mode = httpProxy || httpsProxy ? 'env' : 'none';

@@ -1,6 +1,7 @@
 'use strict';
 
 const { debugTool } = require('../tool-registry');
+const { redactString } = require('../redactor');
 
 // In-memory ring buffer for HTTP request tracking
 const MAX_REQUESTS = 500;
@@ -28,7 +29,7 @@ function recordRequest(method, path, status, durationMs, client = '') {
 }
 
 function getAll() {
-  return [...buffer];
+  return buffer.map((r) => ({ ...r, path: redactString(r.path) }));
 }
 
 // In-flight requests between beginRequest() and the callback it returns.
@@ -115,7 +116,7 @@ debugTool('get_active_requests', 'HTTP requests in flight right now, oldest firs
       if (age > oldest) oldest = age;
       if (age > 30000) stuck++;
       if (age >= minMs) {
-        entries.push({ method: r.method, path: r.path, client: r.client, age_ms: age, started_at: new Date(r.started).toISOString() });
+        entries.push({ method: r.method, path: redactString(r.path), client: r.client, age_ms: age, started_at: new Date(r.started).toISOString() });
       }
     }
     // Oldest first

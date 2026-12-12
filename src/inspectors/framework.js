@@ -1,6 +1,7 @@
 'use strict';
 
 const { debugTool } = require('../tool-registry');
+const { REDACTED, isSensitiveKey, redactString } = require('../redactor');
 
 // get_routes — introspect Express routes
 debugTool('get_routes', 'List all registered Express routes with methods and paths', {})(
@@ -132,10 +133,11 @@ debugTool('get_environment_variables', 'List environment variables (potential se
       env = filtered;
     }
     const masked = {};
-    const secretPatterns = ['KEY', 'SECRET', 'PASSWORD', 'TOKEN', 'CREDENTIAL'];
     for (const [k, v] of Object.entries(env)) {
-      if (secretPatterns.some(s => k.toUpperCase().includes(s))) {
-        masked[k] = '***masked***';
+      if (isSensitiveKey(k)) {
+        masked[k] = REDACTED;
+      } else if (typeof v === 'string') {
+        masked[k] = redactString(v);
       } else {
         masked[k] = v;
       }
