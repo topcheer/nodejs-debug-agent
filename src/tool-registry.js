@@ -305,24 +305,29 @@ class ToolRegistry {
           .then(
             (result) => {
               releaseSlot();
-              settle(redactValue(result));
+              if (timedOut) {
+                settle(toolTimeoutError(name, limitSeconds));
+              } else {
+                settle(redactValue(result));
+              }
             },
             (err) => {
               releaseSlot();
-              settle({ error: redactString(err && err.message ? err.message : String(err)) });
+              if (timedOut) {
+                settle(toolTimeoutError(name, limitSeconds));
+              } else {
+                settle({ error: redactString(err && err.message ? err.message : String(err)) });
+              }
             }
           );
 
         const onAbort = () => {
-          // Only the registry's own deadline answers with the timeout error. A
-          // tool that honours the signal resolves its own promise across async
-          // microtasks when abort fires, so defer the fallback timeout error to
-          // setImmediate (runs immediately after the microtask queue drains).
-          // Either way the slot stays taken until the tool really settles or
-          // the grace timer reclaims it.
+          // Only the registry's own deadline answers with the standardized
+          // timeout error. A parent abort (timedOut === false) lets the tool's
+          // own settlement surface instead of reporting a timeout.
           if (!timedOut) return;
           scheduleReclaim();
-          setImmediate(() => settle(toolTimeoutError(name, limitSeconds)));
+          settle(toolTimeoutError(name, limitSeconds));
         };
         if (controller.signal.aborted) onAbort();
         else controller.signal.addEventListener('abort', onAbort, { once: true });

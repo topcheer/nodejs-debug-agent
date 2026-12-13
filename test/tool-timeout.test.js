@@ -155,11 +155,11 @@ async function main() {
     }
   });
 
-  await asyncTest('an AbortSignal is passed as the second tool argument and is aborted on timeout', async () => {
-    const name = 'm5_signal_tool';
+  await asyncTest('on registry deadline, a tool that resolves on AbortSignal still returns the standardized timeout error', async () => {
+    const name = 'm5_signal_resolve_tool';
     let seenSignal = null;
     let aborted = false;
-    registry.register(new ToolDefinition(name, 'Records the signal.', (args, signal) => {
+    registry.register(new ToolDefinition(name, 'Resolves when aborted.', (args, signal) => {
       seenSignal = signal;
       return new Promise((resolve) => {
         signal.addEventListener('abort', () => { aborted = true; resolve({ cancelled: true }); });
@@ -171,7 +171,45 @@ async function main() {
       assert.ok(seenSignal && typeof seenSignal.addEventListener === 'function', 'tool did not receive an AbortSignal');
       assert.strictEqual(seenSignal.aborted, true);
       assert.strictEqual(aborted, true);
-      assert.strictEqual(res.cancelled, true, 'a tool honouring the signal returns its own result');
+      assert.deepStrictEqual(res, { error: "tool 'm5_signal_resolve_tool' timed out after 0.2 seconds" });
+    } finally {
+      setToolTimeout(baselineTimeout);
+      cleanupTools([name]);
+    }
+  });
+
+  await asyncTest('on registry deadline, a tool that rejects on AbortSignal still returns the standardized timeout error', async () => {
+    const name = 'm5_signal_reject_tool';
+    let aborted = false;
+    registry.register(new ToolDefinition(name, 'Rejects when aborted.', (args, signal) => {
+      return new Promise((_, reject) => {
+        signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); });
+      });
+    }));
+    try {
+      setToolTimeout(0.2);
+      const res = await registry.execute(name, {});
+      assert.strictEqual(aborted, true);
+      assert.deepStrictEqual(res, { error: "tool 'm5_signal_reject_tool' timed out after 0.2 seconds" });
+    } finally {
+      setToolTimeout(baselineTimeout);
+      cleanupTools([name]);
+    }
+  });
+
+  await asyncTest('parent AbortSignal cancellation before deadline is not reported as a registry timeout', async () => {
+    const name = 'm5_parent_abort_tool';
+    registry.register(new ToolDefinition(name, 'Rejects on parent abort.', (args, signal) => {
+      return new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('caller cancelled')));
+      });
+    }));
+    try {
+      setToolTimeout(5);
+      const parent = new AbortController();
+      setTimeout(() => parent.abort(new Error('stop')), 40);
+      const res = await registry.executeWithSignal(name, {}, parent.signal);
+      assert.deepStrictEqual(res, { error: 'caller cancelled' });
     } finally {
       setToolTimeout(baselineTimeout);
       cleanupTools([name]);
