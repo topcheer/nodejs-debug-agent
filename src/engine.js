@@ -25,6 +25,7 @@ const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor } = require('./context-compressor');
 const { startMetricSampler } = require('./inspectors/metric-history');
 const { redactValue, redactString } = require('./redactor');
+const { formatToolResult, DEFAULT_TOOL_RESULT_MAX_CHARS } = require('./tool-result-format');
 
 // The unauthenticated warning is emitted once per process, never per engine.
 // The built-in logging inspector wraps console.error on load, so this must
@@ -57,6 +58,8 @@ class DebugEngine {
     setAllowMutatingTools(!!config.allowMutatingTools);
     // Per-tool timeout backstop (default 30 s; DEBUG_AGENT_TOOL_TIMEOUT_SECONDS).
     setToolTimeout(config.toolTimeoutSeconds);
+    // Budget for the tool-result string (default 12000; DEBUG_AGENT_TOOL_RESULT_MAX_CHARS).
+    this.toolResultMaxChars = config.toolResultMaxChars || DEFAULT_TOOL_RESULT_MAX_CHARS;
     warnIfUnauthenticated(config);
 
     /** Builds and caches the system prompt dynamically from registered tools. */
@@ -279,15 +282,19 @@ class DebugEngine {
   }
 
   /**
-   * Run one tool call and return its JSON result string (never throws).
+   * Run one tool call and return the string written into its tool message
+   * (never throws). The redacted result is serialized, then formatted under the
+   * tool-result budget: within budget it is the exact JSON string, over budget
+   * it is trimmed by shape (never cut in the middle of the JSON).
    */
   async _runOneToolCall(toolName, args) {
+    let result;
     try {
-      const rawResult = await this.tools.execute(toolName, args);
-      return JSON.stringify(redactValue(rawResult));
+      result = await this.tools.execute(toolName, args);
     } catch (e) {
-      return JSON.stringify({ error: redactString(e && e.message ? e.message : String(e)) });
+      result = { error: redactString(e && e.message ? e.message : String(e)) };
     }
+    return formatToolResult(redactValue(result), this.toolResultMaxChars);
   }
 
   /**
@@ -312,7 +319,7 @@ class DebugEngine {
         // Mutating: strictly serial, one at a time.
         const resultStr = await this._runOneToolCall(first.toolName, first.args);
         callback.onToolResult(first.toolName, resultStr);
-        session.addMessage({ role: 'tool', tool_call_id: first.tc.id, content: resultStr.slice(0, 12000) });
+        session.addMessage({ role: 'tool', tool_call_id: first.tc.id, content: resultStr });
         i++;
         continue;
       }
@@ -328,7 +335,7 @@ class DebugEngine {
       if (run.length === 1) {
         const resultStr = await this._runOneToolCall(first.toolName, first.args);
         callback.onToolResult(first.toolName, resultStr);
-        session.addMessage({ role: 'tool', tool_call_id: first.tc.id, content: resultStr.slice(0, 12000) });
+        session.addMessage({ role: 'tool', tool_call_id: first.tc.id, content: resultStr });
         i = end;
         continue;
       }
@@ -348,7 +355,7 @@ class DebugEngine {
       for (let k = 0; k < run.length; k++) {
         const resultStr = results[k];
         callback.onToolResult(run[k].toolName, resultStr);
-        session.addMessage({ role: 'tool', tool_call_id: run[k].tc.id, content: resultStr.slice(0, 12000) });
+        session.addMessage({ role: 'tool', tool_call_id: run[k].tc.id, content: resultStr });
       }
       i = end;
     }

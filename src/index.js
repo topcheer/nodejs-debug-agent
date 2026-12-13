@@ -11,6 +11,9 @@ const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor, CompressionResult } = require('./context-compressor');
 const { createExpressRouter, createFastifyPlugin, createHttpHandler, createKoaMiddleware } = require('./middleware');
 const { resolveClientIP, parseTrustedProxies } = require('./client-ip');
+const {
+  formatToolResult, parseToolResultBudget, DEFAULT_TOOL_RESULT_MAX_CHARS,
+} = require('./tool-result-format');
 const { setEnabled, isEnabled } = require('./runtime-switch');
 const { recordRequest, beginRequest } = require('./inspectors/http-tracker');
 const { getHttpClientConfig, getDnsInfo } = require('./inspectors/http-client-config');
@@ -48,6 +51,11 @@ module.exports = {
   createFastifyPlugin,
   createHttpHandler,
   createKoaMiddleware,
+  // Tool result formatting: the budgeted, shape-aware formatter every engine
+  // path runs a tool result through before it is written into the conversation.
+  formatToolResult,
+  parseToolResultBudget,
+  DEFAULT_TOOL_RESULT_MAX_CHARS,
   // Client IP resolution (trusted-proxy aware; shared by rate limiting and callers).
   resolveClientIP,
   parseTrustedProxies,

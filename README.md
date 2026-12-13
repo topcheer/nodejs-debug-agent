@@ -515,6 +515,7 @@ debugTool('check_redis', 'Check Redis connection', {})(
 | `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `register_health_check`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target with an absolute URL (exact host match, case-insensitive). Loopback is always allowed |
 | `DEBUG_AGENT_TOOL_TIMEOUT_SECONDS` | `30` | Default per-tool execution timeout backstop in seconds (timed-out calls return `{"error": "tool '<name>' timed out after <N> seconds"}`; heavy tools such as `take_heap_snapshot` declare a `120` s limit) |
+| `DEBUG_AGENT_TOOL_RESULT_MAX_CHARS` | `12000` | Budget in characters for the string written into a tool message (unset, empty or not an integer -> `12000`; integers clamped to `1000..100000`). Results within budget are returned untouched; larger ones are trimmed by shape (arrays, long strings, depth) instead of being cut mid-JSON, and carry `"truncated": true` |
 | `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples (720 kept = 2 h at the default); `0` disables `get_metric_trends` / `get_metric_history`, any other value outside 1..3600 falls back to 10 |
 
 The same settings can be passed programmatically (`camelCase`) to any of the
@@ -529,6 +530,7 @@ app.use(createExpressRouter({
   maxBodyBytes: 1048576, rateLimitPerMinute: 60,
   trustedProxies: process.env.DEBUG_AGENT_TRUSTED_PROXIES, // extra proxy IPs/CIDRs
   toolTimeoutSeconds: 30,                     // per-tool timeout backstop in seconds
+  toolResultMaxChars: 12000,                  // budget for a tool-result string
   allowMutatingTools: false,                  // opt in to tools that change state
 }));
 ```
@@ -652,6 +654,40 @@ window).
   contiguous read-only calls run concurrently (max `4` in flight) and results
   are returned in exact call order; mutating calls (including non-GET/HEAD/OPTIONS
   `test_endpoint` / `batch_test_endpoints` calls) run strictly serially.
+
+### Tool result budget
+
+The string the engine writes into a tool message is limited to
+`DEBUG_AGENT_TOOL_RESULT_MAX_CHARS` characters (default `12000`, clamped to
+`1000..100000`; a value that is unset, empty or not an integer - floats included
+- falls back to `12000`). This replaces the old hard cut that could hand the
+model half a JSON document. The budget applies to the final string after
+redaction and is counted in characters, not bytes, so Chinese text is not
+penalised. Every path that writes a tool result goes through it, including the
+concurrent read-only path.
+
+- **Within budget: untouched.** The result is the exact serialized string, with
+  no keys added. A 2 KB list of 60 short items stays complete.
+- **Over budget: trimmed by shape**, in rounds that keep `20`, then `10`, `5`, `2`
+  array items, each round starting from the original result; the first round
+  that fits wins. In a round, at every level: an array with more than `50` items
+  keeps the first K and its object gets a sibling `<field>_truncated` with the
+  number of omitted items; a string value longer than `2000` characters keeps
+  its first `2000` characters followed by `… [truncated, total N chars]`; any
+  container at level `7` or deeper becomes `[object, depth limit]`. Keys are
+  never trimmed, numbers keep their exact digits, and the tool's result object
+  is never modified.
+- **Top-level shapes**: a trimmed object carries `"truncated": true`; a trimmed
+  top-level array becomes `{"items": [...], "items_truncated": N, "truncated": true}`
+  (`items_truncated` is omitted when no item was dropped); a trimmed top-level
+  string becomes `{"result": "first 2000 chars… [truncated, total N chars]", "truncated": true}`.
+- **Fallback**: when even the `2`-item round does not fit, the result is
+  `{"error": "result too large", "chars": N, "preview": "..."}` - the first
+  `2000` characters of the original plus `…` (or `budget - 400` characters when
+  the budget is below `2400`) - so a half JSON document is never emitted.
+
+Non-ASCII characters are never escaped into `\uXXXX`, and a cut never splits a
+surrogate pair.
 
 ## Run the Demo
 

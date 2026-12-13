@@ -41,6 +41,8 @@ export interface AgentConfigOptions {
   trustedProxies?: string | string[];
   /** Default per-tool execution timeout backstop in seconds (DEBUG_AGENT_TOOL_TIMEOUT_SECONDS; default 30). */
   toolTimeoutSeconds?: number;
+  /** Budget in characters for a tool-result string (DEBUG_AGENT_TOOL_RESULT_MAX_CHARS; default 12000, clamped to 1000..100000). */
+  toolResultMaxChars?: number;
   /** Enable tools that change state (trigger_gc, set_log_level, clear_cache, register_health_check, non-safe endpoint tests). Default false. */
   allowMutatingTools?: boolean;
   /** Seconds between flight-recorder samples (720 kept); 0 disables, otherwise clamped to 1..3600 (default 10). */
@@ -64,6 +66,8 @@ export class AgentConfig {
   trustedProxies: string[];
   /** Default per-tool execution timeout backstop in seconds (default 30). */
   toolTimeoutSeconds: number;
+  /** Budget in characters for a tool-result string (default 12000, clamped to 1000..100000). */
+  toolResultMaxChars: number;
   allowMutatingTools: boolean;
   /** Raw configured cadence; the recorder normalizes it (0 = disabled). */
   metricsIntervalSeconds: number;
@@ -169,6 +173,21 @@ export function debugToolWithTimeout(
 export function setToolTimeout(seconds: number): void;
 /** Return the active default per-tool timeout backstop in seconds. */
 export function defaultToolTimeoutSeconds(): number;
+
+// ==================== Tool Result Formatting ====================
+
+/** Default tool-result budget in characters. */
+export const DEFAULT_TOOL_RESULT_MAX_CHARS: 12000;
+/** Parse DEBUG_AGENT_TOOL_RESULT_MAX_CHARS: unset/empty/non-integer -> 12000; integers clamped to 1000..100000. */
+export function parseToolResultBudget(raw?: string | number | null): number;
+/**
+ * Format a tool result under `budget` characters. Within budget the exact
+ * JSON.stringify string is returned untouched; over budget the result is trimmed
+ * by shape (arrays keep 20/10/5/2, long strings, depth) and marked truncated, or
+ * replaced by the `{error: "result too large", chars, preview}` fallback.
+ * Never mutates `result`.
+ */
+export function formatToolResult(result: unknown, budget?: number): string;
 
 /** Toggle mutating tools on the global registry (default off; mirrors AgentConfig.allowMutatingTools). */
 export function setAllowMutatingTools(allowed: boolean): void;

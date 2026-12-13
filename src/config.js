@@ -20,6 +20,9 @@
  *     supply X-Forwarded-For in addition to loopback and private networks.
  *   - toolTimeoutSeconds → per-tool execution timeout backstop
  *     (DEBUG_AGENT_TOOL_TIMEOUT_SECONDS, default 30); a tool may declare its own limit.
+ *   - toolResultMaxChars → budget for the string written into a tool message
+ *     (DEBUG_AGENT_TOOL_RESULT_MAX_CHARS, default 12000, clamped to 1000..100000);
+ *     larger results are trimmed by shape instead of being cut mid-JSON.
  *   - allowMutatingTools=false → tools that change state (trigger_gc, set_log_level,
  *     clear_cache, non-GET/HEAD/OPTIONS endpoint tests) are hidden from the LLM and refused.
  *   - metricsIntervalSeconds → cadence of the flight recorder behind get_metric_history /
@@ -29,6 +32,7 @@
 
 const { normalizeTrustedProxyEntries } = require('./client-ip');
 const { DEFAULT_TOOL_TIMEOUT_SECONDS } = require('./tool-registry');
+const { parseToolResultBudget } = require('./tool-result-format');
 
 function envInt(key, defaultVal) {
   const val = process.env[key];
@@ -123,6 +127,13 @@ class AgentConfig {
     this.toolTimeoutSeconds = Number.isFinite(toolTimeout) && toolTimeout > 0
       ? toolTimeout
       : DEFAULT_TOOL_TIMEOUT_SECONDS;
+
+    // Budget (characters) for the final tool-result string. Unset, empty or not
+    // an integer -> 12000; integers are clamped to 1000..100000.
+    const rawToolResultMaxChars = opts.toolResultMaxChars !== undefined && opts.toolResultMaxChars !== null
+      ? opts.toolResultMaxChars
+      : (process.env.DEBUG_AGENT_TOOL_RESULT_MAX_CHARS || '');
+    this.toolResultMaxChars = parseToolResultBudget(rawToolResultMaxChars);
 
     // Tools with side effects (trigger_gc, set_log_level, clear_cache, non-safe
     // HTTP in endpoint testing). Off by default: they are hidden from the LLM
