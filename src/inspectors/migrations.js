@@ -5,6 +5,10 @@ const { debugTool } = require('../tool-registry');
 // --- Registry of migration providers ---
 const migrationProviders = new Map();
 
+const _sources = {
+  callbackTimeoutMs: 5000,
+};
+
 /**
  * Register a migration provider for inspection.
  * @param {string} name - Identifier for this provider (e.g. 'knex', 'prisma', 'sequelize')
@@ -15,9 +19,47 @@ function registerMigrationProvider(name, provider) {
   migrationProviders.set(name, provider);
 }
 
-async function resolveValue(val) {
-  if (typeof val === 'function') return await val();
-  return val;
+async function resolveValue(val, signal) {
+  if (typeof val !== 'function') return val;
+  const ms = _sources.callbackTimeoutMs;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('migration query aborted'));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(new Error(`migration query timed out after ${ms} ms`));
+    }, ms);
+    if (timer.unref) timer.unref();
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    Promise.resolve()
+      .then(() => val(signal))
+      .then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+  });
 }
 
 /**
@@ -200,7 +242,7 @@ function autoDiscoverProviders() {
 
 // ── get_migration_status ────────────────────────────────────────
 debugTool('get_migration_status', 'Get current database migration state from knex, prisma, sequelize, or typeorm. Shows current migration version for each detected provider.', {})(
-  async function getMigrationStatus() {
+  async function getMigrationStatus(_args, signal) {
     // Auto-discover providers if none registered
     autoDiscoverProviders();
 
@@ -213,7 +255,7 @@ debugTool('get_migration_status', 'Get current database migration state from kne
     const providers = [];
     for (const [name, provider] of migrationProviders) {
       try {
-        const current = await resolveValue(provider.current);
+        const current = await resolveValue(provider.current, signal);
         providers.push({
           name,
           source: provider.source || provider.detected ? provider.source : 'registered',
@@ -233,7 +275,7 @@ debugTool('get_migration_status', 'Get current database migration state from kne
 
 // ── get_pending_migrations ──────────────────────────────────────
 debugTool('get_pending_migrations', 'Get unapplied/pending migrations from knex, prisma, sequelize, or typeorm. Lists migration names that have not yet been applied.', {})(
-  async function getPendingMigrations() {
+  async function getPendingMigrations(_args, signal) {
     autoDiscoverProviders();
 
     if (migrationProviders.size === 0) {
@@ -243,7 +285,7 @@ debugTool('get_pending_migrations', 'Get unapplied/pending migrations from knex,
     const results = [];
     for (const [name, provider] of migrationProviders) {
       try {
-        const pending = await resolveValue(provider.pending);
+        const pending = await resolveValue(provider.pending, signal);
         const pendingList = Array.isArray(pending) ? pending : [];
         results.push({
           name,
@@ -264,7 +306,7 @@ debugTool('get_pending_migrations', 'Get unapplied/pending migrations from knex,
 
 // ── get_migration_history ───────────────────────────────────────
 debugTool('get_migration_history', 'Get applied migration history log from knex, prisma, sequelize, or typeorm. Shows chronologically ordered list of applied migrations.', {})(
-  async function getMigrationHistory() {
+  async function getMigrationHistory(_args, signal) {
     autoDiscoverProviders();
 
     if (migrationProviders.size === 0) {
@@ -274,7 +316,7 @@ debugTool('get_migration_history', 'Get applied migration history log from knex,
     const results = [];
     for (const [name, provider] of migrationProviders) {
       try {
-        const history = await resolveValue(provider.history);
+        const history = await resolveValue(provider.history, signal);
         const historyList = Array.isArray(history) ? history : [];
         results.push({
           name,
@@ -293,4 +335,4 @@ debugTool('get_migration_history', 'Get applied migration history log from knex,
   }
 );
 
-module.exports = { registerMigrationProvider, migrationProviders };
+module.exports = { registerMigrationProvider, migrationProviders, _sources };

@@ -18,6 +18,8 @@
  *   - rateLimitPerMinute → POST /api/chat is limited per client IP (429).
  *   - trustedProxies → extra proxy IPs/CIDRs (DEBUG_AGENT_TRUSTED_PROXIES) allowed to
  *     supply X-Forwarded-For in addition to loopback and private networks.
+ *   - toolTimeoutSeconds → per-tool execution timeout backstop
+ *     (DEBUG_AGENT_TOOL_TIMEOUT_SECONDS, default 30); a tool may declare its own limit.
  *   - allowMutatingTools=false → tools that change state (trigger_gc, set_log_level,
  *     clear_cache, non-GET/HEAD/OPTIONS endpoint tests) are hidden from the LLM and refused.
  *   - metricsIntervalSeconds → cadence of the flight recorder behind get_metric_history /
@@ -26,6 +28,7 @@
  */
 
 const { normalizeTrustedProxyEntries } = require('./client-ip');
+const { DEFAULT_TOOL_TIMEOUT_SECONDS } = require('./tool-registry');
 
 function envInt(key, defaultVal) {
   const val = process.env[key];
@@ -110,6 +113,16 @@ class AgentConfig {
       ? opts.trustedProxies
       : (process.env.DEBUG_AGENT_TRUSTED_PROXIES || '');
     this.trustedProxies = normalizeTrustedProxyEntries(rawTrusted);
+
+    // Per-tool execution timeout backstop in seconds (0 or invalid = default 30).
+    // Heavy tools may declare a longer limit of their own.
+    const rawToolTimeout = opts.toolTimeoutSeconds !== undefined && opts.toolTimeoutSeconds !== null
+      ? opts.toolTimeoutSeconds
+      : (process.env.DEBUG_AGENT_TOOL_TIMEOUT_SECONDS || '');
+    const toolTimeout = Number(rawToolTimeout);
+    this.toolTimeoutSeconds = Number.isFinite(toolTimeout) && toolTimeout > 0
+      ? toolTimeout
+      : DEFAULT_TOOL_TIMEOUT_SECONDS;
 
     // Tools with side effects (trigger_gc, set_log_level, clear_cache, non-safe
     // HTTP in endpoint testing). Off by default: they are hidden from the LLM

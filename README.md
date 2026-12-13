@@ -514,6 +514,7 @@ debugTool('check_redis', 'Check Redis connection', {})(
 | `DEBUG_AGENT_TRUSTED_PROXIES` | *(empty)* | Comma-separated proxy IPs or CIDRs (e.g. `203.0.113.0/24, 2001:db8::/48`) allowed to supply `X-Forwarded-For`. Loopback (`127.0.0.0/8`, `::1`) and private/link-local ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`) are trusted by default. When deployed behind a public reverse proxy, you must add the proxy's IP/CIDR here, otherwise all clients are counted as the same address and share one rate-limit budget |
 | `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `register_health_check`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target with an absolute URL (exact host match, case-insensitive). Loopback is always allowed |
+| `DEBUG_AGENT_TOOL_TIMEOUT_SECONDS` | `30` | Default per-tool execution timeout backstop in seconds (timed-out calls return `{"error": "tool '<name>' timed out after <N> seconds"}`; heavy tools such as `take_heap_snapshot` declare a `120` s limit) |
 | `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples (720 kept = 2 h at the default); `0` disables `get_metric_trends` / `get_metric_history`, any other value outside 1..3600 falls back to 10 |
 
 The same settings can be passed programmatically (`camelCase`) to any of the
@@ -527,6 +528,7 @@ app.use(createExpressRouter({
   maxSessions: 200, sessionTtlSeconds: 3600, maxHistoryMessages: 100,
   maxBodyBytes: 1048576, rateLimitPerMinute: 60,
   trustedProxies: process.env.DEBUG_AGENT_TRUSTED_PROXIES, // extra proxy IPs/CIDRs
+  toolTimeoutSeconds: 30,                     // per-tool timeout backstop in seconds
   allowMutatingTools: false,                  // opt in to tools that change state
 }));
 ```
@@ -621,6 +623,35 @@ budget.
 Oversized request bodies answer `413`, malformed JSON `400`; the agent is never
 mounted at all when `DEBUG_AGENT_ENABLED=false`. All of this is enforced the same
 way by the Express router, Fastify plugin, raw HTTP handler and Koa middleware.
+
+### Tool timeouts and concurrency
+
+Every tool execution runs under a registry-wide timeout backstop
+(`DEBUG_AGENT_TOOL_TIMEOUT_SECONDS`, default `30` s; `take_heap_snapshot`
+declares a `120` s limit). An `AbortSignal` is passed as the second argument to
+tool handlers; even if a tool ignores the signal, the registry returns
+`{"error": "tool '<name>' timed out after <N> seconds"}` without holding up the
+turn, and bounds stuck worker slots (max `32`, rejecting new calls with a clear
+error while saturated and reclaiming abandoned slots after a bounded grace
+window).
+
+- **Per-tool I/O and callback limits**: `get_dns_info` 5 s; `test_endpoint`
+  10 s per request; `batch_test_endpoints` max `20` tests and `25` s total
+  budget; `get_redis_info` / `get_redis_db_size` 5 s; `get_redis_latency` 2 s
+  per PING and 10 s total budget; `get_bull_queues` / `get_bull_queue_stats`
+  5 s; `get_health_status` / `get_health_detail` and migration provider
+  callbacks 5 s each; `get_tcp_connection_states` netstat 2 s; `get_fd_info`
+  `ulimit` 2 s.
+- **Clamped parameters and cooldowns**: `get_event_loop_blocked` `duration` is
+  clamped to `0-5000` ms; `start_cpu_profile` `duration_seconds` is clamped to
+  `1-120` s (default `10`); `get_redis_latency` `samples` is clamped to `1-50`
+  (default `10`); `batch_test_endpoints` caps batches at `20` items;
+  `trigger_gc` and `take_heap_snapshot` enforce a `10` s cooldown between runs
+  (and `take_heap_snapshot` keeps at most `50` stored snapshots).
+- **Concurrency**: when the model requests several tool calls in one turn,
+  contiguous read-only calls run concurrently (max `4` in flight) and results
+  are returned in exact call order; mutating calls (including non-GET/HEAD/OPTIONS
+  `test_endpoint` / `batch_test_endpoints` calls) run strictly serially.
 
 ## Run the Demo
 

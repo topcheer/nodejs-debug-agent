@@ -14,7 +14,9 @@ let _baseUrl = null;
 
 // Replaceable runtime knobs (overridable in tests)
 const _sources = {
-  timeoutMs: 10000,
+  timeoutMs: 10000,   // per request, whole exchange (connect + read)
+  maxBatchTests: 20,  // batch_test_endpoints: at most this many entries are run
+  batchBudgetMs: 25000, // batch_test_endpoints: total time budget for the whole batch
 };
 
 /**
@@ -101,9 +103,14 @@ function resolveEndpointTarget(path) {
 /**
  * Run an async fetch+body operation under an AbortController timeout.
  */
-async function runWithTimeout(timeoutMs, fn) {
+async function runWithTimeout(timeoutMs, fn, parentSignal) {
   const controller = new AbortController();
   let timedOut = false;
+  const onParentAbort = () => controller.abort(parentSignal.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) onParentAbort();
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
@@ -119,6 +126,7 @@ async function runWithTimeout(timeoutMs, fn) {
     throw e;
   } finally {
     clearTimeout(timer);
+    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -183,7 +191,7 @@ debugTool('test_endpoint', 'Make an HTTP request to your own application and ret
   headers: { type: 'object', description: 'Request headers as a JSON object (e.g. {"x-api-key": "..."}).', required: false },
   body: { type: 'string', description: 'Request body as a string (will be sent as-is). For JSON, pass a JSON string.', required: false },
 })(
-  async function testEndpoint({ method, path, headers, body }) {
+  async function testEndpoint({ method, path, headers, body }, parentSignal) {
     if (!path) {
       return { error: 'path is required (e.g. /api/health)' };
     }
@@ -246,7 +254,7 @@ debugTool('test_endpoint', 'Make an HTTP request to your own application and ret
         }
 
         return { response: res, responseBody: parsedBody, duration_ms: elapsed };
-      });
+      }, parentSignal);
 
       // Record tested route
       recordTestedRoute(httpMethod, path);
@@ -279,10 +287,10 @@ debugTool('test_endpoint', 'Make an HTTP request to your own application and ret
 );
 
 // ── batch_test_endpoints ────────────────────────────────────────
-debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each test can specify method, path, headers, body, and an optional expected_status assertion. Returns pass/fail per test.', {
+debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each test can specify method, path, headers, body, and an optional expected_status assertion. Returns pass/fail per test. At most 20 tests are run and the whole batch has a 25 s budget.', {
   tests: { type: 'array', description: 'Array of test specs: [{ method?, path, headers?, body?, expected_status? }]' },
 })(
-  async function batchTestEndpoints({ tests }) {
+  async function batchTestEndpoints({ tests }, parentSignal) {
     if (!tests || !Array.isArray(tests) || tests.length === 0) {
       return { error: 'tests array is required. Each item: { method?, path, headers?, body?, expected_status? }' };
     }
@@ -290,12 +298,23 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
     const results = [];
     let passCount = 0;
     let failCount = 0;
+    const maxTests = _sources.maxBatchTests;
+    const batchStart = Date.now();
 
     for (let i = 0; i < tests.length; i++) {
       const test = tests[i];
       const testResult = { index: i, test: redactValue(test) };
 
       try {
+        // Count cap: entries beyond the limit are refused without a request.
+        if (i >= maxTests) {
+          throw new Error(`batch limit reached: at most ${maxTests} tests are run per call`);
+        }
+        // Total budget: once it is spent the rest are skipped without a request.
+        if (Date.now() - batchStart > _sources.batchBudgetMs) {
+          throw new Error(`batch time budget of ${_sources.batchBudgetMs} ms exhausted`);
+        }
+
         const httpMethod = (test.method || 'GET').toUpperCase();
         // Refusals are reported per entry (caught below) so the remaining
         // tests still run.
@@ -322,7 +341,13 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
           }
         }
 
-        const { status, duration_ms, body } = await runWithTimeout(_sources.timeoutMs, async (signal) => {
+        const remainingBudget = _sources.batchBudgetMs - (Date.now() - batchStart);
+        if (remainingBudget <= 0) {
+          throw new Error(`batch time budget of ${_sources.batchBudgetMs} ms exhausted`);
+        }
+        const perRequestTimeout = Math.min(_sources.timeoutMs, remainingBudget);
+
+        const { status, duration_ms, body } = await runWithTimeout(perRequestTimeout, async (signal) => {
           const response = await fetch(url, { ...fetchOptions, signal });
           const elapsed = Date.now() - start;
 
@@ -338,7 +363,7 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
           }
 
           return { status: response.status, duration_ms: elapsed, body: parsedBody };
-        });
+        }, parentSignal);
 
         // Record tested route
         recordTestedRoute(httpMethod, test.path);
@@ -374,6 +399,7 @@ debugTool('batch_test_endpoints', 'Run multiple endpoint tests in sequence. Each
 
     return {
       total: results.length,
+      max_tests: maxTests,
       passed: passCount,
       failed: failCount,
       pass_rate: results.length > 0 ? `${(passCount / results.length * 100).toFixed(1)}%` : '0%',

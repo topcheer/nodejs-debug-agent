@@ -1,7 +1,13 @@
 'use strict';
 
 const inspector = require('inspector');
-const { debugTool } = require('../tool-registry');
+const { debugTool, debugToolWithTimeout } = require('../tool-registry');
+
+const SNAPSHOT_TIMEOUT_SECONDS = 120;
+const SNAPSHOT_COOLDOWN_MS = 10000;
+const _sources = {
+  cooldownUntilMs: 0,
+};
 
 // --- Stored heap snapshots ---
 const heapSnapshots = new Map();
@@ -119,10 +125,21 @@ function extractTypeStats(rawJson) {
 }
 
 /**
- * take_heap_snapshot — Record current heap state.
+ * take_heap_snapshot — Record current heap state (120 s limit, 10 s cooldown, max 50 stored).
  */
-debugTool('take_heap_snapshot', 'Record current V8 heap state: memory usage (rss, heap used/total/external), object type counts from heap snapshot. Returns snapshot ID and summary.', {})(
+debugToolWithTimeout(
+  'take_heap_snapshot',
+  'Record current V8 heap state: memory usage (rss, heap used/total/external), object type counts from heap snapshot. Returns snapshot ID and summary. Heavy operation (120 s limit, 10 s cooldown, max 50 stored snapshots).',
+  {},
+  SNAPSHOT_TIMEOUT_SECONDS
+)(
   async function takeHeapSnapshot() {
+    const now = Date.now();
+    if (now < _sources.cooldownUntilMs) {
+      const waitSec = Math.ceil((_sources.cooldownUntilMs - now) / 1000);
+      return { error: `take_heap_snapshot is on cooldown (10 seconds between runs; retry in ${waitSec} s)` };
+    }
+    _sources.cooldownUntilMs = now + SNAPSHOT_COOLDOWN_MS;
     try {
       const result = await captureHeapSnapshot();
 
@@ -329,3 +346,5 @@ debugTool('get_leak_candidates', 'Identify potential memory leak candidates: typ
     };
   }
 );
+
+module.exports = { _sources };

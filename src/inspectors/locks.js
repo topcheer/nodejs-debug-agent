@@ -96,20 +96,44 @@ function autoDiscoverMutexes() {
   return found;
 }
 
+const MAX_EVENT_LOOP_WINDOW_MS = 5000;
+
+function cancellableSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) { resolve(); return; }
+    const onAbort = () => { clearTimeout(t); resolve(); };
+    const t = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (t.unref) t.unref();
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 // ── get_event_loop_blocked ──────────────────────────────────────
 debugTool('get_event_loop_blocked', 'Measure event loop blocking using perf_hooks monitorEventLoopDelay. Shows min/max/mean/p99 blocking time in milliseconds. Flags as "blocked" if p99 > 100ms.', {
-  duration: { type: 'integer', description: 'Measurement window in ms before reading stats (default: 1000). Pass 0 to read accumulated stats immediately.', required: false },
+  duration: { type: 'integer', description: 'Measurement window in ms before reading stats, clamped to 0-5000 (default: 0 = accumulated stats).', required: false },
 })(
-  async function getEventLoopBlocked({ duration }) {
+  async function getEventLoopBlocked({ duration }, signal) {
     const h = getEventLoopMonitor();
     if (!h) {
       return { error: 'monitorEventLoopDelay is not available in this environment' };
     }
 
-    // If a measurement window is requested, reset and wait
-    if (duration && duration > 0) {
+    // Clamp the requested window so a large value cannot block the call.
+    let windowMs = 0;
+    if (duration !== undefined && duration !== null) {
+      const n = Number(duration);
+      if (Number.isFinite(n) && n > 0) {
+        windowMs = Math.min(Math.floor(n), MAX_EVENT_LOOP_WINDOW_MS);
+      }
+    }
+
+    // If a measurement window is requested, reset and wait (cancellable).
+    if (windowMs > 0) {
       h.reset();
-      await new Promise(resolve => setTimeout(resolve, duration));
+      await cancellableSleep(windowMs, signal);
     }
 
     // Read stats (values are in nanoseconds → convert to ms)
@@ -130,7 +154,8 @@ debugTool('get_event_loop_blocked', 'Measure event loop blocking using perf_hook
     return {
       status,
       threshold_ms,
-      measurement_window_ms: duration || 'accumulated since start',
+      measurement_window_ms: windowMs || 'accumulated since start',
+      max_window_ms: MAX_EVENT_LOOP_WINDOW_MS,
       event_loop_delay: stats,
       note: status === 'blocked'
         ? `Event loop p99 delay (${stats.p99_ms}ms) exceeds ${threshold_ms}ms threshold. Synchronous operations may be blocking the event loop.`

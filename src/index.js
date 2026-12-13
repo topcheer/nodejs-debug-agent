@@ -1,8 +1,9 @@
 'use strict';
 
 const { AgentConfig } = require('./config');
-const { registry, debugTool, debugMutatingTool, ToolParam, ToolRegistry, ToolDefinition,
-  setAllowMutatingTools, mutatingToolsAllowed, isSafeHttpMethod } = require('./tool-registry');
+const { registry, debugTool, debugMutatingTool, debugToolWithTimeout, ToolParam, ToolRegistry, ToolDefinition,
+  setAllowMutatingTools, mutatingToolsAllowed, isSafeHttpMethod,
+  setToolTimeout, defaultToolTimeoutSeconds } = require('./tool-registry');
 const { LLMClient, StreamHandler } = require('./llm-client');
 const { DebugEngine } = require('./engine');
 const { ChatSession } = require('./chat-session');
@@ -26,11 +27,16 @@ module.exports = {
   ToolDefinition,
   debugTool,
   debugMutatingTool,
+  // Like debugTool, with the tool's own timeout limit in seconds.
+  debugToolWithTimeout,
   ToolParam,
   registry,
   setAllowMutatingTools,
   mutatingToolsAllowed,
   isSafeHttpMethod,
+  // Tool timeout backstop: default limit in seconds, and the active value.
+  setToolTimeout,
+  defaultToolTimeoutSeconds,
   LLMClient,
   StreamHandler,
   DebugEngine,

@@ -39,6 +39,8 @@ export interface AgentConfigOptions {
   rateLimitPerMinute?: number;
   /** Extra trusted proxy IPs or CIDRs (DEBUG_AGENT_TRUSTED_PROXIES; loopback and private networks are trusted by default). */
   trustedProxies?: string | string[];
+  /** Default per-tool execution timeout backstop in seconds (DEBUG_AGENT_TOOL_TIMEOUT_SECONDS; default 30). */
+  toolTimeoutSeconds?: number;
   /** Enable tools that change state (trigger_gc, set_log_level, clear_cache, register_health_check, non-safe endpoint tests). Default false. */
   allowMutatingTools?: boolean;
   /** Seconds between flight-recorder samples (720 kept); 0 disables, otherwise clamped to 1..3600 (default 10). */
@@ -60,6 +62,8 @@ export class AgentConfig {
   rateLimitPerMinute: number;
   /** Extra trusted proxy IPs/CIDRs parsed from DEBUG_AGENT_TRUSTED_PROXIES or options. */
   trustedProxies: string[];
+  /** Default per-tool execution timeout backstop in seconds (default 30). */
+  toolTimeoutSeconds: number;
   allowMutatingTools: boolean;
   /** Raw configured cadence; the recorder normalizes it (0 = disabled). */
   metricsIntervalSeconds: number;
@@ -104,8 +108,14 @@ export class ToolRegistry {
   register(tool: ToolDefinition): void;
   /** Schemas for the tools the LLM may call; mutating tools are omitted while disabled. */
   allSchemas(): ToolSchema[];
-  /** Refused with a `disabled` error when the tool is mutating and disabled. */
-  execute(name: string, args: Record<string, unknown>): Promise<ToolResult>;
+  /** Whether a specific call has side effects and must run serially. */
+  isToolCallMutating(name: string, args?: Record<string, unknown>): boolean;
+  /** Number of tool calls currently occupying a worker slot (running or timed out). */
+  inflightToolWorkers(): number;
+  /** Refused with a `disabled` error when the tool is mutating and disabled; enforces the timeout backstop. */
+  execute(name: string, args: Record<string, unknown>, parentSignal?: AbortSignal): Promise<ToolResult>;
+  /** Same as execute(), passing an optional parent AbortSignal for cooperative cancellation. */
+  executeWithSignal(name: string, args: Record<string, unknown>, parentSignal?: AbortSignal): Promise<ToolResult>;
   /** Every registered tool name, including disabled mutating tools. */
   names(): string[];
 }
@@ -116,8 +126,19 @@ export class ToolDefinition {
   params: Record<string, ToolParamMeta>;
   /** True for tools that change state; hidden and refused unless mutating tools are enabled. */
   readonly mutating: boolean;
+  /** Per-tool timeout backstop in seconds (0 = use registry default). */
+  readonly timeoutSeconds: number;
+  constructor(
+    name: string,
+    description: string,
+    func: (args: Record<string, unknown>, signal?: AbortSignal) => unknown,
+    params?: Record<string, ToolParamMeta>,
+    mutating?: boolean,
+    timeoutSeconds?: number
+  );
+  effectiveTimeoutSeconds(): number;
   schema(): ToolSchema;
-  execute(args?: Record<string, unknown>): Promise<ToolResult>;
+  execute(args?: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult>;
 }
 
 export const registry: ToolRegistry;
@@ -134,6 +155,20 @@ export function debugMutatingTool(
   description: string,
   params?: Record<string, ToolParamMeta>
 ): (target: any, key?: string, descriptor?: PropertyDescriptor) => any;
+
+/** Like debugTool, declaring a per-tool timeout backstop in seconds (e.g. 120 for heap snapshots). */
+export function debugToolWithTimeout(
+  name: string,
+  description: string,
+  params: Record<string, ToolParamMeta>,
+  timeoutSeconds: number,
+  mutating?: boolean
+): (target: any, key?: string, descriptor?: PropertyDescriptor) => any;
+
+/** Set the default per-tool timeout backstop in seconds (0 resets to env / 30 s default). */
+export function setToolTimeout(seconds: number): void;
+/** Return the active default per-tool timeout backstop in seconds. */
+export function defaultToolTimeoutSeconds(): number;
 
 /** Toggle mutating tools on the global registry (default off; mirrors AgentConfig.allowMutatingTools). */
 export function setAllowMutatingTools(allowed: boolean): void;

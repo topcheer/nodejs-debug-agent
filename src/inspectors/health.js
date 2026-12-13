@@ -7,6 +7,51 @@ const { debugTool, debugMutatingTool } = require('../tool-registry');
 // Registry of health checks
 const healthChecks = new Map();
 
+const _sources = {
+  checkTimeoutMs: 5000,
+};
+
+function runCheckWithTimeout(fn, ms, signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('health check aborted'));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(new Error(`health check timed out after ${ms} ms`));
+    }, ms);
+    if (timer.unref) timer.unref();
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    Promise.resolve()
+      .then(() => fn(signal))
+      .then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+  });
+}
+
 /**
  * Register a custom health check at runtime.
  * @param {string} name - Identifier for this health check (e.g. 'database', 'redis')
@@ -18,7 +63,7 @@ function registerHealthCheck(name, fn) {
 
 // ── get_health_status ─────────────────────────────────────────────
 debugTool('get_health_status', 'Run all registered health checks and return aggregate status (UP/DOWN per component). Reports overall status and individual component health.', {})(
-  async function getHealthStatus() {
+  async function getHealthStatus(_args, signal) {
     if (healthChecks.size === 0) {
       return { status: 'No health checks registered. Call registerHealthCheck(name, fn) first.' };
     }
@@ -29,7 +74,7 @@ debugTool('get_health_status', 'Run all registered health checks and return aggr
     for (const [name, checkFn] of healthChecks) {
       const start = Date.now();
       try {
-        const result = await checkFn();
+        const result = await runCheckWithTimeout(checkFn, _sources.checkTimeoutMs, signal);
         const elapsed = Date.now() - start;
         const isUp = result?.status === 'up' || result?.status === 'UP';
         if (!isUp) overallUp = false;
@@ -65,7 +110,7 @@ debugTool('get_health_status', 'Run all registered health checks and return aggr
 debugTool('get_health_detail', 'Run a specific health check by component name and return detailed status information.', {
   component_name: { type: 'string', description: 'Name of the registered health check component to run' },
 })(
-  async function getHealthDetail({ component_name }) {
+  async function getHealthDetail({ component_name }, signal) {
     if (!component_name) {
       return { error: 'component_name is required. Registered checks: ' + (healthChecks.size > 0 ? [...healthChecks.keys()].join(', ') : 'none') };
     }
@@ -80,7 +125,7 @@ debugTool('get_health_detail', 'Run a specific health check by component name an
 
     const start = Date.now();
     try {
-      const result = await checkFn();
+      const result = await runCheckWithTimeout(checkFn, _sources.checkTimeoutMs, signal);
       const elapsed = Date.now() - start;
       const isUp = result?.status === 'up' || result?.status === 'UP';
 
@@ -132,4 +177,4 @@ debugMutatingTool('register_health_check', 'Register a custom health check at ru
   }
 );
 
-module.exports = { registerHealthCheck, healthChecks };
+module.exports = { registerHealthCheck, healthChecks, _sources };

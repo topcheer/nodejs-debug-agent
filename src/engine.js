@@ -19,7 +19,7 @@
  */
 
 const { LLMClient, StreamHandler } = require('./llm-client');
-const { registry, setAllowMutatingTools } = require('./tool-registry');
+const { registry, setAllowMutatingTools, setToolTimeout } = require('./tool-registry');
 const { ChatSession } = require('./chat-session');
 const { SystemPromptBuilder } = require('./system-prompt-builder');
 const { ContextCompressor } = require('./context-compressor');
@@ -55,6 +55,8 @@ class DebugEngine {
     // Mutating tools are off unless the config opts in. Applied before the
     // system prompt is built so disabled tools never appear in it either.
     setAllowMutatingTools(!!config.allowMutatingTools);
+    // Per-tool timeout backstop (default 30 s; DEBUG_AGENT_TOOL_TIMEOUT_SECONDS).
+    setToolTimeout(config.toolTimeoutSeconds);
     warnIfUnauthenticated(config);
 
     /** Builds and caches the system prompt dynamically from registered tools. */
@@ -229,36 +231,7 @@ class DebugEngine {
       // with no intervening messages.
       session.addMessage({ role: 'assistant', content: contentBuilder, tool_calls: toolCalls });
 
-      // Execute each tool call
-      for (const tc of toolCalls) {
-        const toolName = tc.function.name;
-        let args = {};
-        try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) {}
-
-        callback.onToolStart(toolName, tc.function.arguments);
-
-        try {
-          const rawResult = await this.tools.execute(toolName, args);
-          const safeResult = redactValue(rawResult);
-          const resultStr = JSON.stringify(safeResult);
-          callback.onToolResult(toolName, resultStr);
-
-          // Add tool result to conversation
-          session.addMessage({
-            role: 'tool',
-            tool_call_id: tc.id,
-            content: resultStr.slice(0, 12000),
-          });
-        } catch (e) {
-          const errorResult = JSON.stringify({ error: redactString(e && e.message ? e.message : String(e)) });
-          callback.onToolResult(toolName, errorResult);
-          session.addMessage({
-            role: 'tool',
-            tool_call_id: tc.id,
-            content: errorResult,
-          });
-        }
-      }
+      await this._executeToolCalls(session, callback, toolCalls);
 
       // Loop continues → LLM will analyze tool results in the next round
     }
@@ -304,6 +277,85 @@ class DebugEngine {
       this.llm.chatCompletionStreamRaw(finalRequest, handler);
     });
   }
+
+  /**
+   * Run one tool call and return its JSON result string (never throws).
+   */
+  async _runOneToolCall(toolName, args) {
+    try {
+      const rawResult = await this.tools.execute(toolName, args);
+      return JSON.stringify(redactValue(rawResult));
+    } catch (e) {
+      return JSON.stringify({ error: redactString(e && e.message ? e.message : String(e)) });
+    }
+  }
+
+  /**
+   * Execute the model's tool calls. Contiguous read-only calls run
+   * concurrently (at most MAX_CONCURRENT_READ_ONLY_TOOLS in flight) while
+   * mutating calls run strictly serially. Callbacks (onToolStart /
+   * onToolResult) and the tool messages appended to the session always follow
+   * the original call order.
+   */
+  async _executeToolCalls(session, callback, toolCalls) {
+    const parsed = toolCalls.map((tc) => {
+      let args = {};
+      try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) {}
+      return { tc, toolName: tc.function.name, args };
+    });
+
+    for (let i = 0; i < parsed.length;) {
+      const first = parsed[i];
+      callback.onToolStart(first.toolName, first.tc.function.arguments);
+
+      if (this.tools.isToolCallMutating(first.toolName, first.args)) {
+        // Mutating: strictly serial, one at a time.
+        const resultStr = await this._runOneToolCall(first.toolName, first.args);
+        callback.onToolResult(first.toolName, resultStr);
+        session.addMessage({ role: 'tool', tool_call_id: first.tc.id, content: resultStr.slice(0, 12000) });
+        i++;
+        continue;
+      }
+
+      // Collect the contiguous run of read-only calls that follow.
+      let end = i + 1;
+      while (end < parsed.length && !this.tools.isToolCallMutating(parsed[end].toolName, parsed[end].args)) {
+        callback.onToolStart(parsed[end].toolName, parsed[end].tc.function.arguments);
+        end++;
+      }
+
+      const run = parsed.slice(i, end);
+      if (run.length === 1) {
+        const resultStr = await this._runOneToolCall(first.toolName, first.args);
+        callback.onToolResult(first.toolName, resultStr);
+        session.addMessage({ role: 'tool', tool_call_id: first.tc.id, content: resultStr.slice(0, 12000) });
+        i = end;
+        continue;
+      }
+
+      // Run concurrently with a bounded pool; keep each result at its call index.
+      const results = new Array(run.length);
+      let next = 0;
+      const worker = async () => {
+        while (next < run.length) {
+          const idx = next++;
+          results[idx] = await this._runOneToolCall(run[idx].toolName, run[idx].args);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_READ_ONLY_TOOLS, run.length) }, worker));
+
+      // Emit and append in exact call order.
+      for (let k = 0; k < run.length; k++) {
+        const resultStr = results[k];
+        callback.onToolResult(run[k].toolName, resultStr);
+        session.addMessage({ role: 'tool', tool_call_id: run[k].tc.id, content: resultStr.slice(0, 12000) });
+      }
+      i = end;
+    }
+  }
 }
+
+// Read-only tool calls that follow each other run with at most this many in flight.
+const MAX_CONCURRENT_READ_ONLY_TOOLS = 4;
 
 module.exports = { DebugEngine };

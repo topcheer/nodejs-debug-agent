@@ -8,15 +8,21 @@ let profilingSession = null;
 let lastProfile = null;
 let profileTimer = null;
 
+const MIN_PROFILE_DURATION_SECONDS = 1;
+const MAX_PROFILE_DURATION_SECONDS = 120;
+const DEFAULT_PROFILE_DURATION_SECONDS = 10;
+
 /**
  * start_cpu_profile — Start V8 CPU profiling using the built-in inspector module.
- * Auto-stops after duration_seconds.
+ * Auto-stops after duration_seconds (clamped to 1-120 s).
  */
-debugTool('start_cpu_profile', 'Start V8 CPU profiling using the built-in inspector module (Profiler.start). Auto-stops after duration_seconds. Returns profile ID.', {
-  duration_seconds: { type: 'integer', description: 'Duration in seconds before auto-stopping (default 10)', required: false },
+debugTool('start_cpu_profile', 'Start V8 CPU profiling using the built-in inspector module (Profiler.start). Auto-stops after duration_seconds (clamped to 1-120 s). Returns profile ID.', {
+  duration_seconds: { type: 'integer', description: 'Duration in seconds before auto-stopping, clamped to 1-120 (default 10)', required: false },
 })(
   async function startCpuProfile({ duration_seconds }) {
-    const duration = duration_seconds || 10;
+    let duration = Number(duration_seconds);
+    if (!Number.isFinite(duration) || duration <= 0) duration = DEFAULT_PROFILE_DURATION_SECONDS;
+    duration = Math.min(Math.max(Math.floor(duration), MIN_PROFILE_DURATION_SECONDS), MAX_PROFILE_DURATION_SECONDS);
 
     if (profilingSession) {
       return { error: 'CPU profiling already in progress. Call stop_cpu_profile first.' };

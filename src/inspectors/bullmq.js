@@ -5,6 +5,49 @@ const { debugTool } = require('../tool-registry');
 // Registry of Bull/BullMQ queues
 const bullQueues = new Map();
 
+const _sources = {
+  callTimeoutMs: 5000,
+};
+
+function withTimeout(promise, ms, label, signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`${label} aborted`));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(new Error(`${label} timed out after ${ms} ms`));
+    }, ms);
+    if (timer.unref) timer.unref();
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    Promise.resolve(promise).then(
+      (v) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        reject(e);
+      }
+    );
+  });
+}
+
 /**
  * Register a Bull/BullMQ queue for inspection.
  * @param {string} name - Identifier for this queue
@@ -16,7 +59,7 @@ function registerBullQueue(name, queue) {
 
 // ── get_bull_queues ───────────────────────────────────────────────
 debugTool('get_bull_queues', 'List registered Bull/BullMQ queues with job counts (active, completed, delayed, failed, pending/waiting)', {})(
-  async function getBullQueues() {
+  async function getBullQueues(_args, signal) {
     if (bullQueues.size === 0) {
       return { status: 'No Bull/BullMQ queues registered. Call registerBullQueue(name, queue) first.' };
     }
@@ -25,7 +68,7 @@ debugTool('get_bull_queues', 'List registered Bull/BullMQ queues with job counts
 
     for (const [name, queue] of bullQueues) {
       try {
-        const counts = await getQueueCounts(queue);
+        const counts = await withTimeout(getQueueCounts(queue), _sources.callTimeoutMs, `queue ${name}`, signal);
         results.push({
           name,
           type: detectQueueType(queue),
@@ -51,7 +94,7 @@ debugTool('get_bull_queues', 'List registered Bull/BullMQ queues with job counts
 debugTool('get_bull_queue_stats', 'Get per-queue throughput metrics for Bull/BullMQ queues (processed, failed totals, throughput, rates)', {
   queue_name: { type: 'string', description: 'Specific queue name. If omitted, returns stats for all registered queues.', required: false },
 })(
-  async function getBullQueueStats({ queue_name }) {
+  async function getBullQueueStats({ queue_name }, signal) {
     const targets = queue_name ? [[queue_name, bullQueues.get(queue_name)]] : [...bullQueues];
     const queuesToCheck = targets.filter(([name, q]) => q);
 
@@ -63,7 +106,7 @@ debugTool('get_bull_queue_stats', 'Get per-queue throughput metrics for Bull/Bul
 
     for (const [name, queue] of queuesToCheck) {
       try {
-        const stats = await getQueueThroughput(queue);
+        const stats = await withTimeout(getQueueThroughput(queue), _sources.callTimeoutMs, `queue ${name}`, signal);
         results.push({ name, ...stats });
       } catch (e) {
         results.push({ name, error: e.message });
@@ -172,4 +215,4 @@ async function getQueueThroughput(queue) {
   return stats;
 }
 
-module.exports = { registerBullQueue, bullQueues };
+module.exports = { registerBullQueue, bullQueues, _sources };

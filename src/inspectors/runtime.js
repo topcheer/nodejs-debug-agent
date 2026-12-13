@@ -19,9 +19,20 @@ debugTool('get_heap_stats', 'Get V8 heap statistics: total, used, free space', {
   }
 );
 
-// trigger_gc (mutating: forces a GC in the host process)
-debugMutatingTool('trigger_gc', 'Trigger garbage collection and show before/after comparison', {})(
+const GC_COOLDOWN_MS = 10000;
+const _sources = {
+  cooldownUntilMs: 0,
+};
+
+// trigger_gc (mutating: forces a GC in the host process; 10 s cooldown)
+debugMutatingTool('trigger_gc', 'Trigger garbage collection and show before/after comparison (10 s cooldown between calls)', {})(
   async function triggerGc() {
+    const now = Date.now();
+    if (now < _sources.cooldownUntilMs) {
+      const waitSec = Math.ceil((_sources.cooldownUntilMs - now) / 1000);
+      return { error: `trigger_gc is on cooldown (10 seconds between runs; retry in ${waitSec} s)` };
+    }
+    _sources.cooldownUntilMs = now + GC_COOLDOWN_MS;
     const before = v8.getHeapStatistics().used_heap_size;
     if (global.gc) {
       global.gc();
@@ -71,3 +82,5 @@ debugTool('get_v8_flags', 'Get V8 engine flags and Harmony features status', {
     return info;
   }
 );
+
+module.exports = { _sources };

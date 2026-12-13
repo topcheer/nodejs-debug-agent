@@ -9,7 +9,59 @@ const { redactValue, redactString } = require('./redactor');
  * Mutating tools (GC, log level, cache clears, non-safe HTTP to the host app)
  * are hidden from the LLM and refused by execute() while they are disabled,
  * which is the default until DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true.
+ *
+ * Timeout backstop (M5): every call runs under a time limit (default 30 s,
+ * DEBUG_AGENT_TOOL_TIMEOUT_SECONDS; a tool may declare its own limit). The tool
+ * receives an AbortSignal as its second argument. A tool that ignores the
+ * signal still cannot hold the answer, and stuck workers are bounded.
  */
+
+const DEFAULT_TOOL_TIMEOUT_SECONDS = 30;
+const MAX_INFLIGHT_TOOL_WORKERS = 32;
+// How long a timed-out tool may keep its worker slot when it ignores the
+// AbortSignal, past its own deadline, before the slot is reclaimed.
+const _sources = {
+  stuckSlotGraceMs: 5000,
+};
+
+// Explicit default set through setToolTimeout(); 0 = env or built-in default.
+let toolTimeoutOverrideSeconds = 0;
+
+/** Positive number from the environment, or `defaultVal` when unset/invalid. */
+function envPositiveNumber(key, defaultVal) {
+  const raw = process.env[key];
+  if (raw === undefined || raw === '') return defaultVal;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : defaultVal;
+}
+
+/** The active default per-tool timeout in seconds (never <= 0). */
+function defaultToolTimeoutSeconds() {
+  if (toolTimeoutOverrideSeconds > 0) return toolTimeoutOverrideSeconds;
+  return envPositiveNumber('DEBUG_AGENT_TOOL_TIMEOUT_SECONDS', DEFAULT_TOOL_TIMEOUT_SECONDS);
+}
+
+/**
+ * Set the default per-tool timeout backstop in seconds (0 resets to
+ * DEBUG_AGENT_TOOL_TIMEOUT_SECONDS / the 30 s default).
+ */
+function setToolTimeout(seconds) {
+  const n = Number(seconds);
+  toolTimeoutOverrideSeconds = Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Seconds for the timeout error text: integers stay integers, fractions keep their precision. */
+function formatTimeoutSeconds(seconds) {
+  return Number.isInteger(seconds) ? String(seconds) : String(Number(seconds.toFixed(3)));
+}
+
+function toolTimeoutError(name, seconds) {
+  return { error: `tool '${name}' timed out after ${formatTimeoutSeconds(seconds)} seconds` };
+}
+
+function toolSaturatedError(name) {
+  return { error: `tool '${name}' rejected: too many timed-out tool calls still running` };
+}
 
 class ToolParam {
   constructor(description, opts = {}) {
@@ -19,7 +71,7 @@ class ToolParam {
 }
 
 class ToolDefinition {
-  constructor(name, description, func, params = {}, mutating = false) {
+  constructor(name, description, func, params = {}, mutating = false, timeoutSeconds = 0) {
     this.name = name;
     this.description = description;
     this.func = func;
@@ -28,6 +80,14 @@ class ToolDefinition {
     // issue non-safe HTTP requests to the host app. They are hidden from the
     // LLM and refused by execute() unless DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true.
     this.mutating = !!mutating;
+    // Per-tool timeout backstop in seconds (0 = registry default). Heavy tools
+    // such as take_heap_snapshot declare a longer limit.
+    this.timeoutSeconds = Number(timeoutSeconds) > 0 ? Number(timeoutSeconds) : 0;
+  }
+
+  /** The tool's effective timeout backstop in seconds. */
+  effectiveTimeoutSeconds() {
+    return this.timeoutSeconds > 0 ? this.timeoutSeconds : defaultToolTimeoutSeconds();
   }
 
   schema() {
@@ -77,8 +137,8 @@ class ToolDefinition {
     };
   }
 
-  async execute(args = {}) {
-    return await this.func(args);
+  async execute(args = {}, signal) {
+    return await this.func(args, signal);
   }
 }
 
@@ -89,6 +149,7 @@ class ToolRegistry {
     this._schemasCache = null;
     this._schemasCacheSize = -1;
     this._schemasCacheAllowMutating = null;
+    this._inflightWorkers = 0;
   }
 
   _invalidateCache() {
@@ -147,18 +208,132 @@ class ToolRegistry {
     return schemas;
   }
 
-  async execute(name, args) {
+  /**
+   * Whether a specific call has side effects and must be scheduled serially:
+   * a tool registered as mutating, or an endpoint test whose HTTP method (or any
+   * batch entry's method) is not GET/HEAD/OPTIONS.
+   */
+  isToolCallMutating(name, args) {
+    const tool = this.tools.get(name);
+    if (tool && tool.mutating) return true;
+    const a = args && typeof args === 'object' ? args : {};
+    if (name === 'test_endpoint') {
+      return !isSafeHttpMethod(a.method);
+    }
+    if (name === 'batch_test_endpoints' && Array.isArray(a.tests)) {
+      return a.tests.some((t) => t && typeof t === 'object' && !isSafeHttpMethod(t.method));
+    }
+    return false;
+  }
+
+  /** Number of tool calls still occupying a worker slot (running or timed out). */
+  inflightToolWorkers() {
+    return this._inflightWorkers;
+  }
+
+  /**
+   * Run a tool under the timeout backstop. Resolves to the redacted result or a
+   * structured `{ error }` - it never rejects and never holds the caller longer
+   * than the tool's limit, even when the tool ignores the AbortSignal.
+   */
+  async executeWithSignal(name, args, parentSignal) {
     const tool = this.tools.get(name);
     if (!tool) return { error: `Unknown tool: ${name}` };
     if (tool.mutating && !this.allowMutating) {
       return { error: mutatingDisabledError(name) };
     }
-    try {
-      const result = await tool.execute(args);
-      return redactValue(result);
-    } catch (e) {
-      return { error: redactString(e && e.message ? e.message : String(e)) };
+
+    const limitSeconds = tool.effectiveTimeoutSeconds();
+
+    // Bounded worker slots: a tool that ignores its signal keeps its slot until
+    // it settles, so stuck calls cannot accumulate without limit.
+    if (this._inflightWorkers >= MAX_INFLIGHT_TOOL_WORKERS) {
+      return toolSaturatedError(name);
     }
+    this._inflightWorkers++;
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let slotReleased = false;
+    let reclaimTimer = null;
+    const releaseSlot = () => {
+      if (slotReleased) return;
+      slotReleased = true;
+      if (reclaimTimer) clearTimeout(reclaimTimer);
+      this._inflightWorkers--;
+    };
+    // A tool that never settles would hold its slot forever and, once all slots
+    // are taken, starve every later call. So a slot is reclaimed after a
+    // bounded grace period past the deadline; the abandoned tool keeps running
+    // but no longer counts against the bound (it is at most one orphan per
+    // reclaim, and each reclaim frees capacity for healthy tools).
+    const scheduleReclaim = () => {
+      if (slotReleased || reclaimTimer) return;
+      reclaimTimer = setTimeout(releaseSlot, limitSeconds * 1000 + _sources.stuckSlotGraceMs);
+      if (reclaimTimer.unref) reclaimTimer.unref();
+    };
+
+    const onParentAbort = () => controller.abort(parentSignal.reason);
+    if (parentSignal) {
+      if (parentSignal.aborted) onParentAbort();
+      else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    // The deadline timer is deliberately NOT unref'd: an in-flight tool call is
+    // work the process is waiting on, and an unref'd timer would never fire in
+    // an otherwise-idle event loop, leaving the caller hanging forever. It is
+    // always cleared when the call settles, so it never keeps a finished
+    // process alive.
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('tool timeout'));
+    }, limitSeconds * 1000);
+
+    try {
+      return await new Promise((resolve) => {
+        let settled = false;
+        const settle = (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+          resolve(value);
+        };
+
+        Promise.resolve()
+          .then(() => tool.execute(args, controller.signal))
+          .then(
+            (result) => {
+              releaseSlot();
+              settle(redactValue(result));
+            },
+            (err) => {
+              releaseSlot();
+              settle({ error: redactString(err && err.message ? err.message : String(err)) });
+            }
+          );
+
+        const onAbort = () => {
+          // Only the registry's own deadline answers with the timeout error. A
+          // tool that honours the signal resolves its own promise across async
+          // microtasks when abort fires, so defer the fallback timeout error to
+          // setImmediate (runs immediately after the microtask queue drains).
+          // Either way the slot stays taken until the tool really settles or
+          // the grace timer reclaims it.
+          if (!timedOut) return;
+          scheduleReclaim();
+          setImmediate(() => settle(toolTimeoutError(name, limitSeconds)));
+        };
+        if (controller.signal.aborted) onAbort();
+        else controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async execute(name, args, parentSignal) {
+    return this.executeWithSignal(name, args, parentSignal);
   }
 
   names() {
@@ -187,10 +362,18 @@ function debugMutatingTool(name, description, params = {}) {
   return registerToolFactory(name, description, params, true);
 }
 
-function registerToolFactory(name, description, params, mutating) {
+/**
+ * Decorator that also declares the tool's own timeout limit in seconds (0 or
+ * omitted = registry default), e.g. 120 for a heap snapshot.
+ */
+function debugToolWithTimeout(name, description, params, timeoutSeconds, mutating = false) {
+  return registerToolFactory(name, description, params, mutating, timeoutSeconds);
+}
+
+function registerToolFactory(name, description, params, mutating, timeoutSeconds = 0) {
   return function (target, key, descriptor) {
     const func = descriptor ? descriptor.value : target;
-    const tool = new ToolDefinition(name, description, func, params, mutating);
+    const tool = new ToolDefinition(name, description, func, params, mutating, timeoutSeconds);
     registry.register(tool);
     return descriptor || func;
   };
@@ -226,9 +409,19 @@ module.exports = {
   registry,
   debugTool,
   debugMutatingTool,
+  debugToolWithTimeout,
   setAllowMutatingTools,
   mutatingToolsAllowed,
   isSafeHttpMethod,
   mutatingDisabledError,
   ERR_MUTATING_DISABLED,
- };
+  // Timeout backstop (M5)
+  DEFAULT_TOOL_TIMEOUT_SECONDS,
+  MAX_INFLIGHT_TOOL_WORKERS,
+  defaultToolTimeoutSeconds,
+  setToolTimeout,
+  formatTimeoutSeconds,
+  toolTimeoutError,
+  toolSaturatedError,
+  _sources,
+};
