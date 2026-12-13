@@ -125,6 +125,80 @@ async function main() {
     assert.strictEqual(parseToolResultBudget(1500), 1500, 'number in range kept');
   });
 
+  test("budget (leader's ruling): exactly an optional + or - then ASCII digits, with NO trimming", () => {
+    // Whitespace is not trimmed: these are not integers.
+    assert.strictEqual(parseToolResultBudget(' 500 '), 12000, 'surrounding spaces');
+    assert.strictEqual(parseToolResultBudget('500 '), 12000, 'trailing space');
+    assert.strictEqual(parseToolResultBudget(' 500'), 12000, 'leading space');
+    assert.strictEqual(parseToolResultBudget('\t500\n'), 12000, 'tabs and newlines');
+    // Other non-integer spellings.
+    assert.strictEqual(parseToolResultBudget('1_000'), 12000, 'digit separator');
+    assert.strictEqual(parseToolResultBudget('1.0'), 12000, 'trailing .0');
+    assert.strictEqual(parseToolResultBudget('1e3'), 12000, 'exponent');
+    assert.strictEqual(parseToolResultBudget('\uff11\uff12\uff13\uff14'), 12000, 'full-width digits');
+    assert.strictEqual(parseToolResultBudget('\u0661\u0662\u0663'), 12000, 'Arabic-Indic digits');
+    assert.strictEqual(parseToolResultBudget('++500'), 12000, 'double sign');
+    assert.strictEqual(parseToolResultBudget(''), 12000, 'empty');
+    // A leading + and leading zeros are still the integer.
+    assert.strictEqual(parseToolResultBudget('+500'), 1000, '+500 is 500 (clamped to 1000)');
+    assert.strictEqual(parseToolResultBudget('0500'), 1000, '0500 is 500 (clamped to 1000)');
+    assert.strictEqual(parseToolResultBudget('+100000'), 100000, '+100000 is in range');
+    assert.strictEqual(parseToolResultBudget('-0'), 1000, 'negative zero clamps to 1000');
+  });
+
+  test("top-level string (leader's ruling): if the {result, truncated} wrapper does not fit, use the fallback - never the bare trimmed string", () => {
+    // A 50000-character string: the wrapper is ~2062 characters, so it fits 12000...
+    const fits = JSON.parse(formatToolResult('x'.repeat(50000), 12000));
+    assert.deepStrictEqual(Object.keys(fits).sort(), ['result', 'truncated']);
+    // ...but with a smaller budget than the wrapper it must fall back.
+    for (const budget of [1000, 1500, 2000]) {
+      const out = formatToolResult('x'.repeat(50000), budget);
+      assert.ok(out.length <= budget, `budget ${budget}: ${out.length} chars`);
+      const parsed = JSON.parse(out);
+      assert.deepStrictEqual(Object.keys(parsed).sort(), ['chars', 'error', 'preview'], `budget ${budget} must use the fallback`);
+      assert.strictEqual(parsed.error, 'result too large');
+      assert.strictEqual(parsed.chars, 50002, 'the original serialized length (quotes included)');
+      // The bare trimmed string must never be returned.
+      assert.ok(!out.startsWith('"'), 'the bare trimmed string was returned instead of the fallback');
+    }
+  });
+
+  test("fallback (leader's ruling): when escaping expands the preview past the budget, halve it and rebuild until it fits", () => {
+    // Values full of characters JSON escapes (quote, newline, tab each become 2 chars).
+    const tricky = Object.fromEntries(Array.from({ length: 2500 }, (_, i) => [
+      `k${i}`,
+      '"'.repeat(20) + '\n'.repeat(20) + '\t'.repeat(20),
+    ]));
+    for (const budget of [1000, 1200, 1500]) {
+      const out = formatToolResult(tricky, budget);
+      assert.ok(out.length <= budget, `budget ${budget}: fallback is ${out.length} chars`);
+      const parsed = JSON.parse(out);
+      assert.deepStrictEqual(Object.keys(parsed).sort(), ['chars', 'error', 'preview']);
+      assert.strictEqual(parsed.error, 'result too large');
+      assert.ok(parsed.preview.endsWith('\u2026'), 'preview keeps its ellipsis');
+      assert.ok(parsed.preview.length > 0, 'preview was halved away to nothing');
+    }
+  });
+
+  test("key collisions (leader's ruling): rule 13 is order-independent - the formatter's values win whatever the key order", () => {
+    // The tool's own keys come AFTER the arrays here (the reverse of the earlier test).
+    const value = {
+      rows: rows(100, 200),
+      truncated: false,
+      rows_truncated: 'stale',
+    };
+    const out = JSON.parse(formatToolResult(value, 12000));
+    assert.strictEqual(out.truncated, true, 'top-level flag must win');
+    assert.strictEqual(out.rows_truncated, 80, 'the omitted count must win over the stale value');
+    assert.strictEqual(out.rows.length, 20);
+
+    // And with the colliding keys first.
+    const reversed = { truncated: 'nope', rows_truncated: -1, rows: rows(100, 200) };
+    const out2 = JSON.parse(formatToolResult(reversed, 12000));
+    assert.strictEqual(out2.truncated, true);
+    assert.strictEqual(out2.rows_truncated, 80);
+  });
+
   test('budget: AgentConfig reads toolResultMaxChars from env and options', () => {
     const saved = process.env.DEBUG_AGENT_TOOL_RESULT_MAX_CHARS;
     try {

@@ -36,15 +36,17 @@ const ELLIPSIS = '\u2026'; // the single-character horizontal ellipsis the share
  * Unset, empty or not an integer (floats included) -> 12000; integers are
  * clamped to 1000..100000 (0 and negatives become 1000).
  *
+ * An integer is exactly an optional `+` or `-` followed by ASCII digits, with no
+ * trimming: ` 500 `, `1_000`, `1.0`, `1e3` and non-ASCII digits are NOT integers.
+ * `+500` and `0500` are the integer 500.
+ *
  * @param {string|number|null|undefined} raw
  * @returns {number}
  */
 function parseToolResultBudget(raw) {
   if (raw === null || raw === undefined) return DEFAULT_TOOL_RESULT_MAX_CHARS;
-  const text = String(raw).trim();
-  if (text === '') return DEFAULT_TOOL_RESULT_MAX_CHARS;
-  // Integers only: a decimal point, an exponent or any other non-digit text is invalid.
-  if (!/^[+-]?\d+$/.test(text)) return DEFAULT_TOOL_RESULT_MAX_CHARS;
+  const text = String(raw);
+  if (!/^[+-]?[0-9]+$/.test(text)) return DEFAULT_TOOL_RESULT_MAX_CHARS;
   const n = Number(text);
   if (!Number.isSafeInteger(n)) return DEFAULT_TOOL_RESULT_MAX_CHARS;
   return Math.min(Math.max(n, MIN_TOOL_RESULT_MAX_CHARS), MAX_TOOL_RESULT_MAX_CHARS);
@@ -225,12 +227,22 @@ function formatToolResult(result, budget) {
     if (text.length <= limit) return text;
   }
 
-  const previewLen = limit >= 2400 ? 2000 : limit - 400;
-  return JSON.stringify({
-    error: 'result too large',
-    chars: original.length,
-    preview: cutString(original, previewLen) + ELLIPSIS,
-  });
+  // Fallback. Escaping can expand the preview (a quote or a newline becomes two
+  // characters), so build the object, and if it still exceeds the budget halve
+  // the preview and rebuild, repeating until it fits.
+  const chars = original.length;
+  let previewLen = limit >= 2400 ? 2000 : limit - 400;
+  if (previewLen < 1) previewLen = 1;
+
+  for (;;) {
+    const text = JSON.stringify({
+      error: 'result too large',
+      chars,
+      preview: cutString(original, previewLen) + ELLIPSIS,
+    });
+    if (text.length <= limit || previewLen <= 1) return text;
+    previewLen = Math.floor(previewLen / 2);
+  }
 }
 
 module.exports = {
