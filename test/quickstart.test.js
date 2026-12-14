@@ -261,10 +261,11 @@ async function main() {
     const calls = [];
     const encoder = new TextEncoder();
     const ctx = {
-      TextDecoder, JSON,
+      TextDecoder, JSON, AbortController,
       input: { value: 'What is the build info?', style: {}, focus: () => {} },
       sendBtn: {},
-      sessionId: 'session-test', isStreaming: false, BASE_PATH: '/agent',
+      sessionId: 'session-test', isStreaming: false, currentAbortController: null, BASE_PATH: '/agent',
+      setSendState: () => {},
       agentHeaders: () => ({}),
       addUserMessage: (t) => calls.push(['user', t]),
       startAgentStreaming: () => calls.push(['stream-start']),

@@ -261,6 +261,12 @@ function sendJsonRaw(res, status, payload, extraHeaders) {
   res.end(body);
 }
 
+const DEFAULT_SSE_HEARTBEAT_MS = 15000;
+// Test-tunable internal timing (mirrors tool-registry.js / endpoint-test.js).
+const _sources = {
+  sseHeartbeatMs: DEFAULT_SSE_HEARTBEAT_MS,
+};
+
 /**
  * Create the SSE callback object that bridges engine → SSE response.
  */
@@ -295,13 +301,85 @@ function createSseCallback(res, writeFn) {
 }
 
 async function runChat(engine, res, message, sid) {
-  const callback = createSseCallback(res);
-  try {
-    await engine.chat(message, sid, callback);
-  } catch (e) {
-    callback.onError('Internal error: ' + e.message);
+  // One cancel flag per request (C1.4): tripped when the response closes
+  // prematurely, errors, or fails a write (including the SSE heartbeat).
+  const cancelController = new AbortController();
+  const markCancelled = () => {
+    if (!cancelController.signal.aborted) cancelController.abort();
+  };
+  const isCancelled = () => cancelController.signal.aborted;
+
+  const onClose = () => {
+    if (!res.writableEnded) markCancelled();
+  };
+  const onError = () => {
+    markCancelled();
+  };
+  if (typeof res.on === 'function') {
+    res.on('close', onClose);
+    res.on('error', onError);
   }
-  res.end();
+
+  const writeRaw = (chunk) => {
+    if (isCancelled()) return false;
+    if (res.writableEnded || res.destroyed) {
+      markCancelled();
+      return false;
+    }
+    try {
+      res.write(chunk, (err) => {
+        if (err) markCancelled();
+      });
+      return true;
+    } catch (_) {
+      markCancelled();
+      return false;
+    }
+  };
+
+  // Flush SSE headers immediately so a silent model does not block the client
+  // before the first chunk or heartbeat arrives. Note: writeHead() sets
+  // res.headersSent=true while still buffering the header block until flushed.
+  if (typeof res.flushHeaders === 'function') {
+    try {
+      res.flushHeaders();
+    } catch (_) {
+      markCancelled();
+    }
+  }
+
+  // Heartbeat (C1.5): write `: ping\n\n` every 15 s while generating.
+  const heartbeatMs = _sources.sseHeartbeatMs > 0 ? _sources.sseHeartbeatMs : DEFAULT_SSE_HEARTBEAT_MS;
+  const heartbeat = setInterval(() => {
+    writeRaw(': ping\n\n');
+  }, heartbeatMs);
+  if (heartbeat.unref) heartbeat.unref();
+
+  const callback = createSseCallback(res, (event, data) => {
+    const payload = typeof data === 'string' ? data : JSON.stringify(data);
+    writeRaw(`event: ${event}\ndata: ${payload}\n\n`);
+  });
+
+  try {
+    await engine.chat(message, sid, callback, cancelController.signal);
+  } catch (e) {
+    if (!isCancelled()) {
+      callback.onError('Internal error: ' + e.message);
+    }
+  } finally {
+    clearInterval(heartbeat);
+    if (typeof res.removeListener === 'function') {
+      res.removeListener('close', onClose);
+      res.removeListener('error', onError);
+    }
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.end();
+      } catch (_) {
+        // Response socket already closed during shutdown.
+      }
+    }
+  }
 }
 
 // ==================== Express ====================
@@ -748,4 +826,6 @@ module.exports = {
   clientIP,
   resolveClientIP,
   parseTrustedProxies,
+  _sources,
+  _runChat: runChat,
 };

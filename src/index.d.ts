@@ -283,7 +283,7 @@ export interface ChatCallback {
 
 export class DebugEngine {
   constructor(config: AgentConfig);
-  chat(userMessage: string, sessionId: string, callback: ChatCallback): Promise<void>;
+  chat(userMessage: string, sessionId: string, callback: ChatCallback, signal?: AbortSignal): Promise<void>;
   clearSession(sessionId: string): void;
 }
 

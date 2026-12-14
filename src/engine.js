@@ -88,15 +88,19 @@ class DebugEngine {
    * @param {string} userMessage
    * @param {string} sessionId
    * @param {object} callback - { onContent, onToolStart, onToolResult, onComplete, onError, onContextCompressed }
+   * @param {AbortSignal|Function} [signal] - Optional cancel flag (e.g. per-request AbortSignal from middleware).
    */
-  async chat(userMessage, sessionId, callback) {
+  async chat(userMessage, sessionId, callback, signal) {
+    const isCancelled = toCancelCheck(signal);
     try {
       const session = this._getOrCreateSession(sessionId);
       session.addMessage({ role: 'user', content: userMessage });
 
-      await this._runToolLoop(session, callback);
+      await this._runToolLoop(session, callback, isCancelled);
     } catch (e) {
-      callback.onError('Internal error: ' + redactString(e && e.message ? e.message : String(e)));
+      if (!isCancelled()) {
+        callback.onError('Internal error: ' + redactString(e && e.message ? e.message : String(e)));
+      }
     }
   }
 
@@ -155,13 +159,16 @@ class DebugEngine {
 
   // ==================== Core Tool-Calling Loop ====================
 
-  async _runToolLoop(session, callback) {
+  async _runToolLoop(session, callback, isCancelled = () => false) {
     const maxRounds = this.config.llm.maxToolRounds;
     const llmConfig = this.config.llm;
     const systemPrompt = this.systemPrompt;
     const tools = this.tools.allSchemas();
 
     for (let round = 0; round < maxRounds; round++) {
+      // Checkpoint 1 (C1.6): before each model call.
+      if (isCancelled()) return;
+
       // ── Check if context compression is needed ──
       if (round > 0 && this.contextCompressor.needsCompression(session.getCurrentContextTokens())) {
         const result = await this.contextCompressor.compress(session);
@@ -172,6 +179,7 @@ class DebugEngine {
           callback.onContextCompressed(
             result.originalTokens, result.compressedTokens, result.removedRounds);
         }
+        if (isCancelled()) return;
       }
 
       // ── Build the request ──
@@ -187,7 +195,7 @@ class DebugEngine {
         tools,
       };
 
-      // ── Stream the response ──
+      // ── Stream the response (in-flight model call is not interrupted per C1.6) ──
       let contentBuilder = '';
       let toolCallHolder = [];
       let hadError = false;
@@ -206,7 +214,9 @@ class DebugEngine {
         };
         handler.onError = (error) => {
           hadError = true;
-          callback.onError('LLM API error: ' + error.message);
+          if (!isCancelled()) {
+            callback.onError('LLM API error: ' + error.message);
+          }
           resolve();
         };
 
@@ -225,7 +235,7 @@ class DebugEngine {
       if (!toolCalls || toolCalls.length === 0) {
         // No tool calls → final answer is done (content was already streamed)
         session.addMessage({ role: 'assistant', content: contentBuilder, tool_calls: null });
-        callback.onComplete();
+        if (!isCancelled()) callback.onComplete();
         return;
       }
 
@@ -234,10 +244,14 @@ class DebugEngine {
       // with no intervening messages.
       session.addMessage({ role: 'assistant', content: contentBuilder, tool_calls: toolCalls });
 
-      await this._executeToolCalls(session, callback, toolCalls);
+      const cancelled = await this._executeToolCalls(session, callback, toolCalls, isCancelled);
+      if (cancelled) return;
 
       // Loop continues → LLM will analyze tool results in the next round
     }
+
+    // Checkpoint 3 (C1.6): before the final summary.
+    if (isCancelled()) return;
 
     // ── Reached max rounds — force a final summary ──
     const finalRequest = {
@@ -266,14 +280,16 @@ class DebugEngine {
       };
       handler.onComplete = (toolCalls, finishReason, usage) => {
         if (usage) session.recordTokenUsage(usage);
-        callback.onComplete();
+        if (!isCancelled()) callback.onComplete();
         resolve();
       };
       handler.onError = (error) => {
-        callback.onContent('\n\n*I\'ve gathered diagnostic data from multiple tools ' +
-          'but reached the analysis limit. Please ask a more specific question ' +
-          'about a particular component for deeper analysis.*');
-        callback.onComplete();
+        if (!isCancelled()) {
+          callback.onContent('\n\n*I\'ve gathered diagnostic data from multiple tools ' +
+            'but reached the analysis limit. Please ask a more specific question ' +
+            'about a particular component for deeper analysis.*');
+          callback.onComplete();
+        }
         resolve();
       };
 
@@ -304,7 +320,7 @@ class DebugEngine {
    * onToolResult) and the tool messages appended to the session always follow
    * the original call order.
    */
-  async _executeToolCalls(session, callback, toolCalls) {
+  async _executeToolCalls(session, callback, toolCalls, isCancelled = () => false) {
     const parsed = toolCalls.map((tc) => {
       let args = {};
       try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) {}
@@ -312,11 +328,25 @@ class DebugEngine {
     });
 
     for (let i = 0; i < parsed.length;) {
+      // Checkpoint 2 (C1.6 / C1.7): before starting the next call (including
+      // right after the previous tool call ended). Unexecuted calls are paired
+      // with {"error":"cancelled by user"} so history remains valid.
+      if (isCancelled()) {
+        for (let j = i; j < parsed.length; j++) {
+          session.addMessage({
+            role: 'tool',
+            tool_call_id: parsed[j].tc.id,
+            content: CANCELLED_TOOL_RESULT,
+          });
+        }
+        return true;
+      }
+
       const first = parsed[i];
-      callback.onToolStart(first.toolName, first.tc.function.arguments);
 
       if (this.tools.isToolCallMutating(first.toolName, first.args)) {
         // Mutating: strictly serial, one at a time.
+        callback.onToolStart(first.toolName, first.tc.function.arguments);
         const resultStr = await this._runOneToolCall(first.toolName, first.args);
         callback.onToolResult(first.toolName, resultStr);
         session.addMessage({ role: 'tool', tool_call_id: first.tc.id, content: resultStr });
@@ -327,12 +357,12 @@ class DebugEngine {
       // Collect the contiguous run of read-only calls that follow.
       let end = i + 1;
       while (end < parsed.length && !this.tools.isToolCallMutating(parsed[end].toolName, parsed[end].args)) {
-        callback.onToolStart(parsed[end].toolName, parsed[end].tc.function.arguments);
         end++;
       }
 
       const run = parsed.slice(i, end);
       if (run.length === 1) {
+        callback.onToolStart(first.toolName, first.tc.function.arguments);
         const resultStr = await this._runOneToolCall(first.toolName, first.args);
         callback.onToolResult(first.toolName, resultStr);
         session.addMessage({ role: 'tool', tool_call_id: first.tc.id, content: resultStr });
@@ -341,28 +371,59 @@ class DebugEngine {
       }
 
       // Run concurrently with a bounded pool; keep each result at its call index.
+      // Check the cancel flag before picking each queued call so a disconnect while
+      // the first wave is running skips later queued calls without interrupting
+      // already-running tools (C1.6).
       const results = new Array(run.length);
       let next = 0;
       const worker = async () => {
         while (next < run.length) {
+          if (isCancelled()) break;
           const idx = next++;
+          callback.onToolStart(run[idx].toolName, run[idx].tc.function.arguments);
           results[idx] = await this._runOneToolCall(run[idx].toolName, run[idx].args);
         }
       };
       await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_READ_ONLY_TOOLS, run.length) }, worker));
 
-      // Emit and append in exact call order.
+      // Emit and append in exact call order; any call skipped due to cancellation
+      // gets the paired cancelled result (C1.7).
       for (let k = 0; k < run.length; k++) {
-        const resultStr = results[k];
-        callback.onToolResult(run[k].toolName, resultStr);
-        session.addMessage({ role: 'tool', tool_call_id: run[k].tc.id, content: resultStr });
+        if (results[k] === undefined) {
+          session.addMessage({
+            role: 'tool',
+            tool_call_id: run[k].tc.id,
+            content: CANCELLED_TOOL_RESULT,
+          });
+        } else {
+          const resultStr = results[k];
+          callback.onToolResult(run[k].toolName, resultStr);
+          session.addMessage({ role: 'tool', tool_call_id: run[k].tc.id, content: resultStr });
+        }
       }
       i = end;
     }
+
+    return isCancelled();
   }
 }
 
 // Read-only tool calls that follow each other run with at most this many in flight.
 const MAX_CONCURRENT_READ_ONLY_TOOLS = 4;
+
+// Tool result appended for tool calls the model issued that were not executed
+// because the request was cancelled (C1.7), keeping history paired.
+const CANCELLED_TOOL_RESULT = JSON.stringify({ error: 'cancelled by user' });
+
+/**
+ * Normalize an optional cancel flag into a zero-arg predicate.
+ * Accepts an AbortSignal (same convention as M5's ToolRegistry.execute), a
+ * function `() => boolean`, or omitted (library callers see no change).
+ */
+function toCancelCheck(signal) {
+  if (!signal) return () => false;
+  if (typeof signal === 'function') return () => !!signal();
+  return () => !!signal.aborted;
+}
 
 module.exports = { DebugEngine };

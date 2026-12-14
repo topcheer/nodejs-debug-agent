@@ -5,8 +5,9 @@
  * All CSS and JS are inline — zero external dependencies.
  * Includes a self-contained markdown renderer (no CDN needed).
  *
- * Ported from the .NET Debug Agent ChatPage.cs with identical
- * HTML/CSS/JS for visual and behavioral parity.
+ * The `basePath` parameter is retained in the signature for caller
+ * compatibility and ignored: the page computes `BASE_PATH` in the browser
+ * from `window.location.pathname`.
  */
 
 function render(basePath) {
@@ -14,7 +15,7 @@ function render(basePath) {
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Node.js Debug Agent</title>
 <style>
   :root {
@@ -150,7 +151,8 @@ function render(basePath) {
   .md pre .copy-btn:hover { background: var(--surface-hover); color: var(--text); }
   .md pre code {
     display: block; background: none; padding: 10px 14px;
-    font-size: 13px; line-height: 1.5; overflow-x: auto;
+    font-size: 13px; line-height: 1.5; white-space: pre;
+    overflow-x: auto; -webkit-overflow-scrolling: touch;
   }
   .md blockquote {
     margin: 8px 0; padding: 6px 14px; border-left: 3px solid var(--accent);
@@ -208,6 +210,8 @@ function render(basePath) {
   }
   .send-btn:hover:not(:disabled) { background: var(--accent-hover); }
   .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .send-btn[data-state="generating"] { background: var(--red); }
+  .send-btn[data-state="generating"]:hover:not(:disabled) { background: #ff6a63; }
 
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: var(--bg); }
@@ -223,6 +227,16 @@ function render(basePath) {
     max-width: var(--max-width); margin: 0 auto; padding: 8px 12px;
     background: rgba(210, 153, 34, 0.08); border: 1px solid var(--orange);
     border-radius: 6px; font-size: 12px; color: var(--orange); text-align: center;
+  }
+
+  @media (max-width: 640px) {
+    body { height: 100dvh; }
+    .header { padding: calc(10px + env(safe-area-inset-top)) 14px 10px; }
+    .chat-container { padding: 12px; }
+    .message-avatar { display: none; }
+    .input-area { padding: 12px 12px calc(12px + env(safe-area-inset-bottom)); }
+    #input { font-size: 16px; }
+    .send-btn { min-width: 44px; min-height: 44px; }
   }
 </style>
 </head>
@@ -249,13 +263,13 @@ function render(basePath) {
   <div class="input-area">
     <div class="input-wrapper">
       <textarea class="input-field" id="input" placeholder="Describe the issue... (Shift+Enter for newline)" rows="1"></textarea>
-      <button class="send-btn" id="send">Send</button>
+      <button class="send-btn" id="send" data-state="idle">Send</button>
     </div>
   </div>
 
 <script>
 const sessionId = 'session-' + Math.random().toString(36).substring(2, 11);
-const BASE_PATH = '${basePath}';
+const BASE_PATH = window.location.pathname.replace(/\\/+$/, '');
 
 // When the agent is protected by an API key, open the UI as /agent?api_key=...
 // and every request below carries it as a Bearer header.
@@ -273,9 +287,33 @@ const sendBtn = document.getElementById('send');
 const clearLink = document.getElementById('clear-link');
 
 let isStreaming = false;
+let currentAbortController = null;
 let currentAgentContent = null;
 let renderTimer = null;
 let toolBadgesContainer = null;
+
+function setSendState(state) {
+  sendBtn.setAttribute('data-state', state);
+  if (state === 'generating') {
+    sendBtn.disabled = false;
+    sendBtn.textContent = 'Stop';
+    sendBtn.setAttribute('aria-label', 'Stop generating');
+  } else if (state === 'stopping') {
+    sendBtn.disabled = true;
+    sendBtn.textContent = 'Stopping\u2026';
+    sendBtn.setAttribute('aria-label', 'Stop generating');
+  } else {
+    sendBtn.disabled = false;
+    sendBtn.textContent = 'Send';
+    sendBtn.removeAttribute('aria-label');
+  }
+}
+
+function stopGeneration() {
+  if (!isStreaming || !currentAbortController || currentAbortController.signal.aborted) return;
+  setSendState('stopping');
+  currentAbortController.abort();
+}
 
 input.addEventListener('input', () => {
   input.style.height = 'auto';
@@ -283,8 +321,18 @@ input.addEventListener('input', () => {
 });
 input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  else if (e.key === 'Escape' && isStreaming) { e.preventDefault(); stopGeneration(); }
 });
-sendBtn.addEventListener('click', sendMessage);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isStreaming) { e.preventDefault(); stopGeneration(); }
+});
+sendBtn.addEventListener('click', () => {
+  if (isStreaming) stopGeneration();
+  else sendMessage();
+});
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', autoScroll);
+}
 clearLink.addEventListener('click', (e) => {
   e.preventDefault();
   if (confirm('Clear conversation history?')) {
@@ -448,6 +496,8 @@ function finalizeAgentContent() {
   if (currentAgentContent && currentAgentContent._rawText) {
     currentAgentContent.innerHTML = renderMarkdown(currentAgentContent._rawText);
     autoScroll();
+  } else if (currentAgentContent) {
+    currentAgentContent.innerHTML = '';
   }
 }
 
@@ -501,8 +551,9 @@ async function sendMessage() {
   if (!text || isStreaming) return;
 
   isStreaming = true;
-  sendBtn.disabled = true;
-  sendBtn.textContent = '...';
+  const controller = new AbortController();
+  currentAbortController = controller;
+  setSendState('generating');
   input.value = '';
   input.style.height = 'auto';
 
@@ -516,7 +567,8 @@ async function sendMessage() {
     const response = await fetch(BASE_PATH + '/api/chat', {
       method: 'POST',
       headers: agentHeaders(),
-      body: JSON.stringify({message: text, sessionId: sessionId})
+      body: JSON.stringify({message: text, sessionId: sessionId}),
+      signal: controller.signal
     });
     if (!response.ok) throw new Error('HTTP ' + response.status);
 
@@ -561,7 +613,9 @@ async function sendMessage() {
 
     function consumeLine(line) {
       const trimmed = line.replace(/\\r$/, '');
-      if (trimmed.startsWith('event:')) {
+      if (trimmed.startsWith(':')) {
+        return;
+      } else if (trimmed.startsWith('event:')) {
         // A new event line ends the previous frame even without the blank line.
         if (currentEvent) dispatchEvent();
         currentEvent = trimmed.substring(6).trim();
@@ -593,12 +647,17 @@ async function sendMessage() {
     if (currentEvent) dispatchEvent();
     finalizeAgentContent();
   } catch (err) {
-    addError('Connection error: ' + err.message);
-    finalizeAgentContent();
+    if ((err && err.name === 'AbortError') || controller.signal.aborted) {
+      finalizeAgentContent();
+      addSystemNotice('Stopped');
+    } else {
+      addError('Connection error: ' + err.message);
+      finalizeAgentContent();
+    }
   } finally {
     isStreaming = false;
-    sendBtn.disabled = false;
-    sendBtn.textContent = 'Send';
+    currentAbortController = null;
+    setSendState('idle');
     input.focus();
   }
 }
@@ -607,6 +666,6 @@ async function sendMessage() {
 </html>`;
 }
 
-const CHAT_HTML = render('/agent');
+const CHAT_HTML = render();
 
 module.exports = { render, CHAT_HTML };
