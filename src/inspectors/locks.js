@@ -269,4 +269,87 @@ debugTool('get_lock_contention', 'Get contention statistics for registered async
   }
 );
 
+// ── detect_deadlock (M8 contract) ────────────────────────────────
+// Node has one event-loop thread and no runtime lock graph to walk, so the wait
+// graph is built from what the host registered (registerLock): `unavailable` when
+// nothing is registered, `heuristic` otherwise. Nothing is made up: deadlock_detected
+// stays null (the runtime cannot see cycles), a cycle is never reported from a guess,
+// and the waiters are the pending acquisitions the registered locks themselves count.
+debugTool('detect_deadlock', 'Circular-wait check over the locks the host registered with registerLock: pending acquisitions per lock and a risk level; unavailable when nothing is registered', {})(
+  async function detectDeadlock() {
+    const registeredLocks = [];
+    for (const [name, lock] of locks) {
+      const info = inspectLock(name, lock);
+      const waiting = typeof info.waiting === 'number' ? info.waiting : 0;
+      registeredLocks.push({
+        name,
+        type: info.type,
+        is_locked: info.is_locked === true ? true : info.is_locked === false ? false : null,
+        waiting,
+      });
+    }
+
+    const waitingThreads = [];
+    for (const info of registeredLocks) {
+      for (let i = 0; i < info.waiting; i++) {
+        // Who waits and who holds is not recorded by the lock objects; the lock is.
+        waitingThreads.push({
+          thread_id: null,
+          thread_name: null,
+          waiting_on_lock: info.name,
+          lock_owner: null,
+          wait_ms: null,
+        });
+      }
+    }
+    const lockedWithWaiters = registeredLocks.filter((l) => l.is_locked === true && l.waiting > 0);
+
+    const detection = registeredLocks.length === 0 ? 'unavailable' : 'heuristic';
+    const riskLevel = lockedWithWaiters.length >= 2 ? 'high' : lockedWithWaiters.length === 1 ? 'elevated' : 'none';
+    let recommendation;
+    if (detection === 'unavailable') {
+      recommendation = 'No locks registered: call registerLock(name, mutex) for each async-mutex or custom lock so their pending acquisitions can be reported.';
+    } else if (riskLevel === 'high') {
+      recommendation = `${lockedWithWaiters.length} registered locks are held while other acquisitions wait on them, the shape of a circular wait: check the order in which ${lockedWithWaiters.map((l) => l.name).join(', ')} are acquired and released.`;
+    } else if (riskLevel === 'elevated') {
+      recommendation = `${lockedWithWaiters[0].name} is held while ${lockedWithWaiters[0].waiting} acquisition(s) wait on it: check that its holder releases it on every path.`;
+    } else {
+      recommendation = 'No registered lock is held with waiters; nothing suggests a circular wait.';
+    }
+
+    const handles = process._getActiveHandles ? process._getActiveHandles() : [];
+    let workerThreads = 0;
+    for (const h of handles) {
+      const typeName = h && h.constructor ? h.constructor.name : '';
+      if (typeName === 'Worker') workerThreads++;
+    }
+    let eventLoop = null;
+    const h = getEventLoopMonitor();
+    if (h) {
+      const NS_TO_MS = 1e6;
+      eventLoop = {
+        p99_delay_ms: +(h.percentile(99) / NS_TO_MS).toFixed(2),
+        max_delay_ms: +(h.max / NS_TO_MS).toFixed(2),
+        status: h.percentile(99) / NS_TO_MS > 100 ? 'blocked' : 'responsive',
+      };
+    }
+
+    return {
+      deadlock_detected: null,
+      detection,
+      blocked_thread_count: waitingThreads.length,
+      deadlocked_threads: [],
+      waiting_threads: waitingThreads,
+      cycle_count: 0,
+      risk_level: riskLevel,
+      recommendation,
+      node: {
+        worker_threads: workerThreads,
+        event_loop: eventLoop,
+        registered_locks: registeredLocks,
+      },
+    };
+  }
+);
+
 module.exports = { registerLock, locks, getEventLoopMonitor };

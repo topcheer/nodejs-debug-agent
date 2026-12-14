@@ -93,6 +93,75 @@ async function main() {
     }
   });
 
+  // ==================== detect_deadlock (new) ====================
+
+  const { registerLock, locks } = require('../src/inspectors/locks');
+
+  /** Looks like an async-mutex Mutex to the inspector: acquire/release/isLocked and a _waiters list. */
+  function fakeMutex({ locked = true, waiters = 0 } = {}) {
+    return {
+      _waiters: Array.from({ length: waiters }, (_, i) => ({ resolve: () => {}, i })),
+      async acquire() {},
+      release() {},
+      runExclusive(fn) { return fn(); },
+      isLocked() { return locked; },
+    };
+  }
+
+  await test('M8 step 2 detect_deadlock: default arguments with nothing registered return every common key and detection unavailable', async () => {
+    const saved = new Map(locks);
+    locks.clear();
+    try {
+      const res = await through('detect_deadlock');
+      assertKeys(res, commonKeys('detect_deadlock', ['deadlock_detected', 'detection', 'blocked_thread_count', 'deadlocked_threads', 'waiting_threads', 'cycle_count', 'risk_level', 'recommendation']), 'detect_deadlock');
+      assert.strictEqual(res.detection, 'unavailable');
+      assert.strictEqual(res.deadlock_detected, null, 'Node cannot walk async continuations: null, never a made-up false');
+      assert.strictEqual(res.blocked_thread_count, 0);
+      assert.deepStrictEqual(res.deadlocked_threads, []);
+      assert.deepStrictEqual(res.waiting_threads, []);
+      assert.strictEqual(res.cycle_count, 0);
+      assert.strictEqual(res.risk_level, 'none');
+      assert.strictEqual(typeof res.recommendation, 'string');
+      assert.ok(/registerLock/.test(res.recommendation), 'the recommendation says how to register locks');
+      assert.ok(res.node && typeof res.node === 'object');
+      assert.ok(typeof res.node.worker_threads === 'number');
+      assert.ok(res.node.event_loop && typeof res.node.event_loop === 'object');
+      assert.deepStrictEqual(res.node.registered_locks, []);
+    } finally {
+      for (const [k, v] of saved) locks.set(k, v);
+    }
+  });
+
+  await test('M8 step 2 detect_deadlock: registered locks give the heuristic wait list and the risk level; no cycle is invented', async () => {
+    const saved = new Map(locks);
+    locks.clear();
+    try {
+      registerLock('m8_dd_a', fakeMutex({ locked: true, waiters: 2 }));
+      registerLock('m8_dd_b', fakeMutex({ locked: false, waiters: 0 }));
+      const res = await through('detect_deadlock');
+      assert.strictEqual(res.detection, 'heuristic');
+      assert.strictEqual(res.deadlock_detected, null, 'no runtime lock graph in Node: null');
+      assert.strictEqual(res.cycle_count, 0, 'the heuristic found no cycle');
+      assert.deepStrictEqual(res.deadlocked_threads, []);
+      assert.strictEqual(res.blocked_thread_count, 2);
+      assert.strictEqual(res.waiting_threads.length, 2);
+      for (const w of res.waiting_threads) {
+        assert.strictEqual(w.waiting_on_lock, 'm8_dd_a');
+        assert.ok('thread_id' in w && 'thread_name' in w && 'lock_owner' in w && 'wait_ms' in w);
+      }
+      assert.strictEqual(res.risk_level, 'elevated', 'one locked lock with waiters');
+      assert.deepStrictEqual(res.node.registered_locks.map((l) => [l.name, l.is_locked, l.waiting]), [['m8_dd_a', true, 2], ['m8_dd_b', false, 0]]);
+
+      registerLock('m8_dd_c', fakeMutex({ locked: true, waiters: 1 }));
+      const two = await through('detect_deadlock');
+      assert.strictEqual(two.risk_level, 'high', 'two locked locks with waiters at once: the shape of a cycle');
+      assert.strictEqual(two.blocked_thread_count, 3);
+    } finally {
+      locks.clear();
+      for (const [k, v] of saved) locks.set(k, v);
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
