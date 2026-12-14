@@ -160,11 +160,12 @@ debugTool('get_runtime_version', 'Get key dependency versions (express, react, n
       ? packages.split(',').map(s => s.trim()).filter(Boolean)
       : defaultPkgs;
 
-    // Try package.json first
+    // Try package.json first (M8: read on the thread pool, not readFileSync)
+    const fsp = fs.promises;
     const pkgVersions = {};
     try {
       const pkgPath = path.join(process.cwd(), 'package.json');
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      const pkg = JSON.parse(await fsp.readFile(pkgPath, 'utf8'));
       const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
       for (const name of pkgList) {
         if (deps[name]) {
@@ -173,28 +174,33 @@ debugTool('get_runtime_version', 'Get key dependency versions (express, react, n
       }
     } catch (e) {}
 
-    // Also check require.cache for actually loaded versions
+    // Also check require.cache for actually loaded versions. M8: this used to
+    // be `require(name)`, which loaded 28 packages (322 modules) into the host
+    // process as a side effect of a read-only tool. require.resolve finds the
+    // main file without executing anything; the module's exports are then read
+    // from the cache, so nothing is loaded that the host has not loaded itself.
     const loadedVersions = {};
     for (const name of pkgList) {
       try {
-        const mod = require(name);
-        // Try common version patterns
-        if (mod.version) {
-          loadedVersions[name] = mod.version;
+        const mainPath = require.resolve(name);
+        const cached = require.cache[mainPath];
+        if (cached && cached.exports && cached.exports.version) {
+          loadedVersions[name] = cached.exports.version;
         }
       } catch (e) {}
     }
 
-    // Check node_modules for actual version
+    // Check node_modules for actual version (thread pool; one small read per
+    // search path until the package's own package.json is found)
     const installedVersions = {};
     for (const name of pkgList) {
       try {
-        const modPath = require.resolve.paths(name)
-          ? require.resolve.paths(name).map(p => path.join(p, name, 'package.json'))
+        const candidates = require.resolve.paths(name)
+          ? require.resolve.paths(name).map((p) => path.join(p, name, 'package.json'))
           : [];
-        for (const pp of modPath) {
+        for (const pp of candidates) {
           try {
-            const pkg = JSON.parse(fs.readFileSync(pp, 'utf8'));
+            const pkg = JSON.parse(await fsp.readFile(pp, 'utf8'));
             if (pkg.name === name) {
               installedVersions[name] = pkg.version;
               break;
