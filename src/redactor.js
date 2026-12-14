@@ -56,8 +56,9 @@ const COMPACT_ROOTS = [
   'encryptionkey', 'accountkey', 'sharedaccesskey',
 ];
 
-const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const PEM_PRIVATE_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g;
+const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_BEGIN_MARK = '-----BEGIN ';
 const HEADER_SECRET_RE = /(\b(?:Authorization|Set-Cookie|Cookie|X-API-Key)\s*:\s*)([^\r\n]+)/gi;
 // Anchored on the literal '://' through a lookbehind (M8 rule R): a leading
 // greedy scheme class re-scanned the tail from every position of a long string
@@ -134,6 +135,38 @@ function looksLikeBasicBase64Cred(cred) {
 }
 
 /**
+ * Mask PEM private-key blocks in one left-to-right pass (M8 item 6). Each BEGIN
+ * header takes the nearest END header after it; a BEGIN with no END after it
+ * masks the rest of the string. This is exactly the result of the two
+ * substitutions it replaces (complete blocks first, then every BEGIN left
+ * without an END to the end of the string), whose lazy `[\s\S]*?` rescanned the
+ * rest of the string for every BEGIN it could not close - quadratic, about 4 x
+ * per doubling on a flood of headers.
+ */
+function redactPem(text) {
+  if (text.indexOf(PEM_BEGIN_MARK) < 0) return text;
+  let out = '';
+  let copied = 0; // everything before this offset is already in `out`
+  let from = 0; // where the next BEGIN search starts
+  for (;;) {
+    PEM_BEGIN_RE.lastIndex = from;
+    const begin = PEM_BEGIN_RE.exec(text);
+    if (begin === null) break;
+    out += text.slice(copied, begin.index) + REDACTED;
+    PEM_END_RE.lastIndex = begin.index + begin[0].length;
+    const end = PEM_END_RE.exec(text);
+    if (end === null) {
+      copied = text.length; // no END: everything after this BEGIN is masked
+      break;
+    }
+    copied = end.index + end[0].length;
+    from = copied;
+  }
+  if (copied < text.length) out += text.slice(copied);
+  return out;
+}
+
+/**
  * Redact secret patterns within a string. If the string parses as a JSON object
  * or array and any nested value is redacted, return the re-serialized redacted
  * JSON; otherwise return the original string verbatim (no decode/re-encode).
@@ -160,9 +193,7 @@ function redactString(value, seen, depth = 0) {
     }
   }
 
-  let s = value;
-  s = s.replace(PEM_PRIVATE_KEY_RE, REDACTED);
-  s = s.replace(PEM_PRIVATE_HEADER_RE, REDACTED);
+  let s = redactPem(value);
   s = s.replace(HEADER_SECRET_RE, `$1${REDACTED}`);
   s = s.replace(URL_USERINFO_RE, `${REDACTED}@`);
   s = s.replace(CONN_STR_SECRET_RE, `$1${REDACTED}`);

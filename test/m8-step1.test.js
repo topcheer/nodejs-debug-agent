@@ -403,6 +403,93 @@ async function main() {
     }
   });
 
+  // ==================== Item 6 (leader's addition): PEM lazy regex is quadratic ====================
+
+  const { redactString } = require('../src/redactor');
+  const PEM_R = '[REDACTED]';
+  const pemBegin = (kind = '') => `-----BEGIN ${kind}PRIVATE KEY-----`;
+  const pemEnd = (kind = '') => `-----END ${kind}PRIVATE KEY-----`;
+
+  function medianMs(fn, runs = 5) {
+    fn(); // warm-up (discarded)
+    const samples = [];
+    for (let i = 0; i < runs; i++) {
+      const start = performance.now();
+      fn();
+      samples.push(performance.now() - start);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[Math.floor(samples.length / 2)];
+  }
+
+  await test('M8 item 6: a flood of PEM BEGIN headers (2,000 lines, ~256,000 chars) is masked within 200 ms and at most triples when doubled', () => {
+    const flood = (lines) => (pemBegin() + 'x'.repeat(100) + '\n').repeat(lines);
+    const small = flood(2000);
+    const large = flood(4000);
+    assert.ok(small.length > 250000 && large.length > 500000, `fixture sizes: ${small.length}, ${large.length}`);
+    // No END anywhere: the whole text is masked (bare and as a field of a JSON tool result).
+    assert.strictEqual(redactString(small), PEM_R);
+    const wrapped = JSON.stringify({ log: small, lines: 2000 });
+    assert.deepStrictEqual(JSON.parse(redactValue(wrapped)), { log: PEM_R, lines: 2000 });
+
+    const tSmall = medianMs(() => redactString(small));
+    const tLarge = medianMs(() => redactString(large));
+    console.log(`    BEGIN flood: ${small.length} chars ${tSmall.toFixed(2)} ms, ${large.length} chars ${tLarge.toFixed(2)} ms, ratio ${(tLarge / tSmall).toFixed(2)}`);
+    assert.ok(tSmall <= 200, `2000 lines took ${tSmall.toFixed(1)} ms (bar: 200 ms)`);
+    assert.ok(tLarge <= 3 * tSmall, `doubling the flood took ${tLarge.toFixed(1)} ms vs ${tSmall.toFixed(1)} ms (bar: 3x)`);
+  });
+
+  await test('M8 item 6: PEM masking keeps the result of the two regexes it replaces (handcrafted cases and 4,000 seeded random strings)', () => {
+    // The two substitutions the redactor used before M8: complete blocks first (each BEGIN
+    // takes the nearest END after it), then every BEGIN left without an END hides the rest.
+    const HEADER = '[A-Z0-9 ]*';
+    const ORACLE_BLOCK = new RegExp(`-----BEGIN ${HEADER}PRIVATE KEY-----[\\s\\S]*?-----END ${HEADER}PRIVATE KEY-----`, 'g');
+    const ORACLE_TRUNCATED = new RegExp(`-----BEGIN ${HEADER}PRIVATE KEY-----[\\s\\S]*`, 'g');
+    const oracle = (text) => text.replace(ORACLE_BLOCK, PEM_R).replace(ORACLE_TRUNCATED, PEM_R);
+
+    const begin = pemBegin('RSA ');
+    const end = pemEnd('RSA ');
+    const handcrafted = [
+      `pre ${begin}\nMIIB\n${end} post`,
+      `${begin}\nA\n${end}\n${begin}\nB\n${end}`,
+      `pre ${begin}\nMIIB`, // truncated: no END follows
+      `${begin}\nA\n${begin}\nB\n${end}`, // the first BEGIN takes the (only) END
+      `${begin}\nA\n${begin}\nB`, // first BEGIN has no END: everything after it is masked
+      `${end}\n${begin}\nA\n${end}`,
+      `${end} only`,
+      `${pemBegin('ENCRYPTED ')}\nA\n${pemEnd('ENCRYPTED ')}`,
+      pemBegin().slice(0, -1), // one dash short: not a header
+      begin, // header at the very end
+      '',
+      'no key here',
+      `pre ${pemBegin('OPENSSH ')}\nA\n${pemEnd()} post`, // the END label may differ from the BEGIN label
+    ];
+    for (const text of handcrafted) {
+      assert.strictEqual(redactString(text), oracle(text), JSON.stringify(text));
+      assert.strictEqual(redactValue(text), oracle(text), JSON.stringify(text));
+    }
+
+    // Seeded PRNG so every run sees the same corpus (mulberry32, seed 20261214 like the Python test).
+    const tokens = [
+      pemBegin(), pemBegin('RSA '), pemBegin('EC '), pemBegin('OPENSSH '),
+      pemEnd(), pemEnd('RSA '), pemEnd('EC '),
+      '-----BEGIN ', ' PRIVATE KEY-----', '-----END ', '----', ' ', '\n', 'abc', 'MIIBVAIBADANBg', PEM_R,
+    ];
+    let seed = 20261214;
+    const rnd = () => {
+      seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    for (let k = 0; k < 4000; k++) {
+      const count = Math.floor(rnd() * 11);
+      let text = '';
+      for (let i = 0; i < count; i++) text += tokens[Math.floor(rnd() * tokens.length)];
+      assert.strictEqual(redactString(text), oracle(text), JSON.stringify(text));
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
