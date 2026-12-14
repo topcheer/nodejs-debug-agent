@@ -307,6 +307,102 @@ async function main() {
     }
   });
 
+  // ==================== Item 5 (leader's addition): multi-byte characters cut across TCP writes ====================
+
+  const http = require('http');
+  const { LLMClient } = require('../src/llm-client');
+
+  /** Serves `writes` (Buffers) in order with a pause between them, so each arrives as its own 'data' event. */
+  function startSplitServer(writes, { status = 200, type = 'text/event-stream' } = {}) {
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(status, { 'Content-Type': type });
+          writes.reduce(
+            (p, chunk) => p.then(() => new Promise((r) => setTimeout(r, 20))).then(() => { res.write(chunk); }),
+            Promise.resolve(),
+          ).then(() => res.end());
+        });
+      });
+      server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+    });
+  }
+
+  const sse = (delta, finish = undefined) => `data: ${JSON.stringify({
+    id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm',
+    choices: [{ index: 0, delta, finish_reason: finish === undefined ? null : finish }],
+  })}\n\n`;
+
+  await test('M8 item 5: a data line cut inside a multi-byte character decodes to the original text (streaming path)', async () => {
+    const text = 'before-\u20ac-after \u4e2d\u6587 \u2713';
+    const tail = 'tail-\u4e2d';
+    const line1 = Buffer.from(sse({ role: 'assistant', content: text }), 'utf8');
+    const line2 = Buffer.from(sse({ content: tail }, 'stop'), 'utf8');
+    const done = Buffer.from('data: [DONE]\n\n', 'utf8');
+    // Cuts: one byte into the euro sign (E2 82 AC), one byte into 中 (E4 B8 AD), and inside "[DONE]".
+    const cut1 = line1.indexOf(0xe2) + 1;
+    const cut2 = line2.indexOf(0xe4) + 1;
+    const cut3 = done.indexOf(Buffer.from('[DO')) + 3;
+    assert.ok(cut1 > 0 && cut2 > 0 && cut3 > 0, 'test fixture must contain the multi-byte characters');
+    const { server, port } = await startSplitServer([
+      line1.subarray(0, cut1), line1.subarray(cut1),
+      line2.subarray(0, cut2), line2.subarray(cut2),
+      done.subarray(0, cut3), done.subarray(cut3),
+    ]);
+    try {
+      const client = new LLMClient({ baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm', timeoutSeconds: 10, maxRetries: 0 });
+      const out = await new Promise((resolve, reject) => {
+        const content = [];
+        client.chatCompletionStreamRaw({ messages: [] }, {
+          onContent: (c) => content.push(c),
+          onComplete: (calls, finish) => resolve({ content: content.join(''), calls, finish }),
+          onError: (e) => reject(e),
+        });
+      });
+      assert.ok(!out.content.includes('\uFFFD'), `replacement character in decoded content: ${JSON.stringify(out.content)}`);
+      assert.ok(Buffer.compare(Buffer.from(out.content, 'utf8'), Buffer.from(text + tail, 'utf8')) === 0,
+        `decoded content differs: ${JSON.stringify(out.content)}`);
+      assert.strictEqual(out.finish, 'stop');
+      assert.deepStrictEqual(out.calls, []);
+    } finally {
+      server.closeAllConnections && server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  await test('M8 item 5: a JSON response cut inside a multi-byte character parses to the original text (non-streaming path)', async () => {
+    const text = '\u6458\u8981-\u20ac-\u5b8c\u6210';
+    const body = Buffer.from(JSON.stringify({ id: 'x', choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }), 'utf8');
+    const cut = body.indexOf(0xe2) + 1;
+    const { server, port } = await startSplitServer([body.subarray(0, cut), body.subarray(cut)], { type: 'application/json' });
+    try {
+      const client = new LLMClient({ baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm', timeoutSeconds: 10, maxRetries: 0 });
+      const parsed = await client.chatCompletion({ messages: [] });
+      assert.strictEqual(parsed.choices[0].message.content, text);
+    } finally {
+      server.closeAllConnections && server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  await test('M8 item 5: an error body cut inside a multi-byte character reaches the error message intact', async () => {
+    const text = '\u9519\u8bef-\u20ac';
+    const body = Buffer.from(text, 'utf8');
+    const cut = body.indexOf(0xe2) + 1;
+    const { server, port } = await startSplitServer([body.subarray(0, cut), body.subarray(cut)], { status: 400, type: 'text/plain' });
+    try {
+      const client = new LLMClient({ baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm', timeoutSeconds: 10, maxRetries: 0 });
+      const err = await client.chatCompletion({ messages: [] }).then(() => null, (e) => e);
+      assert.ok(err, 'a 400 answer must reject');
+      assert.ok(err.message.includes(text), `error message lost the text: ${err.message}`);
+      assert.ok(!err.message.includes('\uFFFD'), `replacement character in error message: ${err.message}`);
+    } finally {
+      server.closeAllConnections && server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

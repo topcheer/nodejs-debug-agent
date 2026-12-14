@@ -15,6 +15,7 @@
 
 const https = require('https');
 const http = require('http');
+const { StringDecoder } = require('string_decoder');
 
 // Reusable agents with keepAlive for connection reuse (avoids TCP handshake per request)
 const _httpAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
@@ -127,11 +128,12 @@ class LLMClient {
       }, (res) => {
         const code = res.statusCode;
 
-        // Handle retriable errors
+        // Handle retriable errors (body decoded once, so a multi-byte character cut across writes survives)
         if (code >= 400) {
-          let errorBody = '';
-          res.on('data', c => errorBody += c);
+          const errorChunks = [];
+          res.on('data', c => errorChunks.push(c));
           res.on('end', () => {
+            const errorBody = Buffer.concat(errorChunks).toString('utf8');
             const error = new Error(`LLM API error ${code}: ${errorBody}`);
             error._statusCode = code;
             error._retriable = this._isRetriable(code);
@@ -142,14 +144,18 @@ class LLMClient {
           return;
         }
 
-        // Process SSE stream
+        // Process SSE stream. M8: bytes go through a StringDecoder before the
+        // line split, so a multi-byte character cut across two TCP writes is
+        // held until its last byte arrives instead of becoming U+FFFD (the
+        // provider may chunk at any byte boundary).
         let buffer = '';
+        const decoder = new StringDecoder('utf8');
         const toolCallMap = new Map(); // index → { id, function: { name, arguments } }
         let finishReason = null;
         let usage = null;
 
         res.on('data', (chunk) => {
-          buffer += chunk.toString();
+          buffer += decoder.write(chunk);
           const lines = buffer.split('\n');
           buffer = lines.pop(); // Keep incomplete line
 
@@ -206,7 +212,8 @@ class LLMClient {
         });
 
         res.on('end', () => {
-          // Process remaining buffer
+          // Flush any bytes the decoder still holds, then process the remaining buffer.
+          buffer += decoder.end();
           if (buffer.trim().startsWith('data:')) {
             const dataStr = buffer.trim().substring(5).trim();
             if (dataStr !== '[DONE]') {
@@ -291,11 +298,14 @@ class LLMClient {
         timeout: this.cfg.timeoutSeconds * 1000,
       }, (res) => {
         const code = res.statusCode;
-        let chunks = '';
-        res.on('data', c => chunks += c);
+        // M8: accumulate Buffers and decode once (a per-chunk toString turned a
+        // multi-byte character cut across writes into U+FFFD).
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
         res.on('end', () => {
+          const bodyText = Buffer.concat(chunks).toString('utf8');
           if (code >= 400) {
-            const error = new Error(`LLM API error ${code}: ${chunks}`);
+            const error = new Error(`LLM API error ${code}: ${bodyText}`);
             error._statusCode = code;
             error._retriable = this._isRetriable(code);
             const retryAfter = res.headers['retry-after'];
@@ -304,9 +314,9 @@ class LLMClient {
             return;
           }
           try {
-            resolve(JSON.parse(chunks));
+            resolve(JSON.parse(bodyText));
           } catch (e) {
-            reject(new Error(`Failed to parse response: ${chunks.slice(0, 200)}`));
+            reject(new Error(`Failed to parse response: ${bodyText.slice(0, 200)}`));
           }
         });
       });
