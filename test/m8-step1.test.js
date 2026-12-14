@@ -125,8 +125,9 @@ async function main() {
       assert.strictEqual(execSyncCalls, 0, 'get_fd_info ran execSync');
       if (process.platform === 'linux' || process.platform === 'darwin') {
         assert.strictEqual(typeof res.soft_limit, 'number', `soft_limit should be a number, got ${JSON.stringify(res.soft_limit)}`);
-        assert.strictEqual(typeof res.hard_limit, 'number', `hard_limit should be a number, got ${JSON.stringify(res.hard_limit)}`);
-        assert.ok(res.hard_limit >= res.soft_limit, 'hard limit below soft limit');
+        // "unlimited" was and is reported as null (not a finite number).
+        assert.ok(res.hard_limit === null || typeof res.hard_limit === 'number', `hard_limit should be a number or null, got ${JSON.stringify(res.hard_limit)}`);
+        if (res.hard_limit !== null) assert.ok(res.hard_limit >= res.soft_limit, 'hard limit below soft limit');
       }
     } finally {
       childProcess.execSync = original;

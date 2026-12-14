@@ -22,12 +22,12 @@ debugTool('get_fd_info', 'Get open file descriptor count and system limits (RLIM
       }
     } catch (e) {}
 
-    // Try to get open FDs count
+    // Try to get open FDs count (M8: readdir on the thread pool, not readdirSync)
     try {
       if (process.platform === 'linux') {
         // Linux: read /proc/self/fd
         const fdDir = '/proc/self/fd';
-        const fds = fs.readdirSync(fdDir);
+        const fds = await fs.promises.readdir(fdDir);
         info.open_fds = fds.length;
         info.method = '/proc/self/fd';
       } else if (process.platform === 'darwin') {
@@ -48,23 +48,60 @@ debugTool('get_fd_info', 'Get open file descriptor count and system limits (RLIM
       info.error = e.message;
     }
 
-    // Try to get soft/hard limits
-    try {
-      // Use child_process to get ulimit
-      const { execSync } = require('child_process');
-      if (process.platform === 'linux' || process.platform === 'darwin') {
-        try {
-          // ulimit -n gives soft limit
-          const softOut = execSync('ulimit -n', { encoding: 'utf8', timeout: 2000 }).trim();
-          info.soft_limit = parseInt(softOut, 10) || null;
-        } catch (e) {}
-        try {
-          // ulimit -Hn gives hard limit
-          const hardOut = execSync('ulimit -Hn', { encoding: 'utf8', timeout: 2000 }).trim();
-          info.hard_limit = parseInt(hardOut, 10) || null;
-        } catch (e) {}
+    // Try to get soft/hard limits. M8: this used to be two execSync('ulimit')
+    // shell spawns (about 10 ms of blocked event loop, up to the 2 s timeout on
+    // a stuck shell). Linux reads the process's own limits file; elsewhere the
+    // same shell command runs asynchronously on the thread pool.
+    if (process.platform === 'linux') {
+      const limits = await readProcSelfLimits();
+      if (limits) {
+        info.soft_limit = limits.soft;
+        info.hard_limit = limits.hard;
       }
-    } catch (e) {}
+    }
+    if (info.soft_limit === null && (process.platform === 'linux' || process.platform === 'darwin')) {
+      const limits = await readUlimitAsync();
+      if (limits) {
+        info.soft_limit = limits.soft;
+        info.hard_limit = limits.hard;
+      }
+    }
     return info;
   }
 );
+
+/** "Max open files  soft hard" from /proc/self/limits; null when unavailable. */
+async function readProcSelfLimits() {
+  try {
+    const text = await fs.promises.readFile('/proc/self/limits', 'utf8');
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('Max open files')) continue;
+      const fields = line.trim().split(/\s+/);
+      return { soft: parseLimit(fields[3]), hard: parseLimit(fields[4]) };
+    }
+  } catch (e) {}
+  return null;
+}
+
+/** `ulimit -n` and `ulimit -Hn` in one asynchronous shell; null on failure. */
+function readUlimitAsync() {
+  return new Promise((resolve) => {
+    let execFile;
+    try {
+      ({ execFile } = require('child_process'));
+    } catch (e) {
+      resolve(null);
+      return;
+    }
+    execFile('/bin/sh', ['-c', 'ulimit -n; ulimit -Hn'], { timeout: 2000, encoding: 'utf8' }, (err, stdout) => {
+      if (err) return resolve(null);
+      const [soft, hard] = String(stdout).trim().split(/\s+/);
+      resolve({ soft: parseLimit(soft), hard: parseLimit(hard) });
+    });
+  });
+}
+
+/** A numeric rlimit, or null for "unlimited" / unparsable text. */
+function parseLimit(text) {
+  return parseInt(text, 10) || null;
+}
