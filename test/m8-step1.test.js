@@ -1,0 +1,239 @@
+'use strict';
+
+/**
+ * M8 step 1 regression tests for nodejs-debug-agent (docs/design/m8-rules.md, S1/S2/R).
+ *
+ * Item numbers follow the plan's "调研得出、尚未复核的条目" list for Node:
+ *   1a  blocking: get_installed_packages scans node_modules synchronously
+ *   1b  blocking: get_runtime_version require()s packages into the host process
+ *       and reads package.json files synchronously
+ *   1c  blocking: get_fd_info runs `ulimit` through execSync
+ *   1d  blocking: the runtime-switch poller reads the switch file synchronously every second
+ *   2   WebSocket echo after registerWSServer - does not hold (hardening.test.js covers it)
+ *   3   four framework adapters - conclusion only (report)
+ *   R   redactor speed on long strings (rule R)
+ *
+ * Run: node test/m8-step1.test.js   (also part of `npm test`)
+ */
+
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { performance } = require('perf_hooks');
+
+const { registry } = require('../src');
+const runtimeSwitch = require('../src/runtime-switch');
+const { redactValue } = require('../src/redactor');
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  \u2713 ${name}`);
+  } catch (e) {
+    failed++;
+    console.error(`  \u2717 ${name}`);
+    console.error(`    ${e.message}`);
+  }
+}
+
+/** Counts synchronous fs calls made through the shared fs module while `fn` runs. */
+async function countSyncFsCalls(fn) {
+  const names = ['readdirSync', 'readFileSync', 'existsSync', 'statSync', 'lstatSync', 'accessSync', 'openSync'];
+  const originals = {};
+  const calls = [];
+  for (const name of names) {
+    originals[name] = fs[name];
+    fs[name] = function (...args) {
+      calls.push(name);
+      return originals[name].apply(this, args);
+    };
+  }
+  try {
+    const result = await fn();
+    return { result, calls };
+  } finally {
+    for (const name of names) fs[name] = originals[name];
+  }
+}
+
+function tempFile(content) {
+  const file = path.join(os.tmpdir(), `m8-step1-${process.pid}-${Math.random().toString(36).slice(2)}.tmp`);
+  fs.writeFileSync(file, content);
+  return { file, remove: () => { try { fs.rmSync(file); } catch (e) {} } };
+}
+
+async function main() {
+  console.log('\n  Running nodejs-debug-agent M8 step 1 tests\n');
+
+  // ==================== Item 1: blocking calls ====================
+
+  await test('M8 item 1a: get_installed_packages scans node_modules without synchronous fs calls on the event loop', async () => {
+    const { result, calls } = await countSyncFsCalls(() => registry.execute('get_installed_packages', {}));
+    assert.deepStrictEqual(calls, [], `synchronous fs calls during get_installed_packages: ${calls.join(', ')}`);
+    assert.strictEqual(typeof result.total, 'number');
+    assert.ok(Array.isArray(result.packages), 'packages must stay an array');
+    assert.ok(result.total > 0, 'no packages found in node_modules');
+    assert.ok(result.packages.length <= result.total);
+    for (const p of result.packages.slice(0, 5)) {
+      assert.strictEqual(typeof p.name, 'string');
+      assert.ok('version' in p, `${p.name} has no version key`);
+    }
+    // The prefix filter and the sort stay as they were.
+    const filtered = await registry.execute('get_installed_packages', { prefix: 'express' });
+    assert.ok(filtered.packages.length >= 1, 'express should be installed (dev dependency)');
+    assert.ok(filtered.packages.every((p) => p.name.toLowerCase().includes('express')));
+    const names = result.packages.map((p) => p.name);
+    assert.deepStrictEqual(names, [...names].sort((a, b) => a.localeCompare(b)), 'packages must stay sorted by name');
+  });
+
+  await test('M8 item 1b: get_runtime_version neither loads packages into the process nor reads package.json synchronously', async () => {
+    const cacheBefore = Object.keys(require.cache).length;
+    const { result, calls } = await countSyncFsCalls(() => registry.execute('get_runtime_version', {}));
+    const cacheAfter = Object.keys(require.cache).length;
+    assert.strictEqual(cacheAfter, cacheBefore,
+      `get_runtime_version loaded ${cacheAfter - cacheBefore} modules into the host process`);
+    assert.deepStrictEqual(calls, [], `synchronous fs calls during get_runtime_version: ${calls.join(', ')}`);
+    assert.strictEqual(typeof result.package_count, 'number');
+    assert.ok(result.packages && typeof result.packages === 'object');
+
+    // A package the host has really loaded is still reported as loaded, with its version,
+    // without the tool loading anything new.
+    require('express');
+    const expressBefore = Object.keys(require.cache).length;
+    const res2 = await registry.execute('get_runtime_version', { packages: 'express,koa' });
+    assert.strictEqual(Object.keys(require.cache).length, expressBefore, 'the tool loaded modules while inspecting');
+    assert.strictEqual(res2.packages.express.loaded_in_memory, true, 'express is loaded by this test');
+    assert.strictEqual(typeof res2.packages.express.installed, 'string');
+    assert.strictEqual(res2.packages.koa.loaded_in_memory, false, 'koa is not loaded by this test');
+  });
+
+  await test('M8 item 1c: get_fd_info reads the open-files limits without a synchronous child process', async () => {
+    const childProcess = require('child_process');
+    const original = childProcess.execSync;
+    let execSyncCalls = 0;
+    childProcess.execSync = function (...args) {
+      execSyncCalls++;
+      return original.apply(this, args);
+    };
+    try {
+      const res = await registry.execute('get_fd_info', {});
+      assert.strictEqual(execSyncCalls, 0, 'get_fd_info ran execSync');
+      if (process.platform === 'linux' || process.platform === 'darwin') {
+        assert.strictEqual(typeof res.soft_limit, 'number', `soft_limit should be a number, got ${JSON.stringify(res.soft_limit)}`);
+        assert.strictEqual(typeof res.hard_limit, 'number', `hard_limit should be a number, got ${JSON.stringify(res.hard_limit)}`);
+        assert.ok(res.hard_limit >= res.soft_limit, 'hard limit below soft limit');
+      }
+    } finally {
+      childProcess.execSync = original;
+    }
+  });
+
+  await test('M8 item 1d: the runtime-switch poller reads the switch file without a synchronous read on the event loop', async () => {
+    const tmp = tempFile('false\n');
+    runtimeSwitch.resetForTest(false);
+    try {
+      // The initial state is read once at mount time (unchanged, one-shot).
+      runtimeSwitch.configureRuntimeSwitch({ runtimeToggle: true, enabledFile: tmp.file });
+      assert.strictEqual(runtimeSwitch.isEnabled(), false, 'switch file "false" must close the gate at mount');
+
+      fs.writeFileSync(tmp.file, 'true\n');
+      const { calls } = await countSyncFsCalls(async () => {
+        await runtimeSwitch.pollSwitchFile();
+      });
+      assert.deepStrictEqual(calls, [], `synchronous fs calls during pollSwitchFile: ${calls.join(', ')}`);
+      assert.strictEqual(runtimeSwitch.isEnabled(), true, 'switch file "true" did not open the gate');
+
+      // Bad content and a missing file still keep the last state.
+      fs.writeFileSync(tmp.file, 'maybe\n');
+      await runtimeSwitch.pollSwitchFile();
+      assert.strictEqual(runtimeSwitch.isEnabled(), true, 'unparsable content changed the state');
+      fs.rmSync(tmp.file);
+      await runtimeSwitch.pollSwitchFile();
+      assert.strictEqual(runtimeSwitch.isEnabled(), true, 'a removed file changed the state');
+      fs.writeFileSync(tmp.file, 'off\n');
+      await runtimeSwitch.pollSwitchFile();
+      assert.strictEqual(runtimeSwitch.isEnabled(), false, 'switch file "off" did not close the gate');
+      // pollSwitchFile is awaitable (a Promise), so callers can rely on the read having landed.
+      const again = runtimeSwitch.pollSwitchFile();
+      assert.ok(again && typeof again.then === 'function', 'pollSwitchFile must return a Promise');
+      await again;
+    } finally {
+      runtimeSwitch.resetForTest(false);
+      tmp.remove();
+    }
+  });
+
+  // ==================== R: redactor speed on long strings ====================
+
+  await test('M8 R: redaction of long strings stays within the bar (every case <= 200 ms, L2 <= 5 x L1)', async () => {
+    const rows = [];
+    for (let i = 0; i < 2000; i++) rows.push({ id: i, p: 'x'.repeat(100) });
+    const cases = {
+      L1: { pad: 'x'.repeat(15000) },
+      L2: { pad: 'x'.repeat(50000) },
+      L3: { pad: 'eyJhbGciOiJIUzI1NiJ9.' + 'AbCdEfGh12'.repeat(1500) + '.' + 'Zx9Yy8Xx7Ww6'.repeat(12) },
+      A: rows,
+    };
+    const times = {};
+    for (const [name, input] of Object.entries(cases)) {
+      redactValue(input); // warm-up
+      const runs = [];
+      for (let i = 0; i < 5; i++) {
+        const start = performance.now();
+        redactValue(input);
+        runs.push(performance.now() - start);
+      }
+      runs.sort((a, b) => a - b);
+      times[name] = +runs[Math.floor(runs.length / 2)].toFixed(2); // median of 5
+    }
+    for (const [name, ms] of Object.entries(times)) {
+      assert.ok(ms <= 200, `${name} took ${ms} ms (bar: 200 ms)`);
+    }
+    const ratio = times.L2 / times.L1;
+    assert.ok(ratio <= 5, `L2 took ${ratio.toFixed(2)} x L1 (${times.L2} ms vs ${times.L1} ms; bar: 5 x)`);
+    console.log(`    L1 ${times.L1} ms, L2 ${times.L2} ms, L3 ${times.L3} ms, A ${times.A} ms, L2/L1 ${ratio.toFixed(2)}`);
+  });
+
+  await test('M8 R: URL userinfo redaction keeps its mask on every edge case after the linear rewrite', () => {
+    const R = '[REDACTED]';
+    const cases = [
+      ['postgres://user:pass@host:5432/db', `postgres://${R}@host:5432/db`],
+      ['https://alice:secret@example.com/x?y=1', `https://${R}@example.com/x?y=1`],
+      ['redis://:pwd@h', `redis://${R}@h`],
+      ['mongodb+srv://a:b@c', `mongodb+srv://${R}@c`],
+      ['ftp://user:pw@h', `ftp://${R}@h`],
+      ['1abcd://u:p@h', `1abcd://${R}@h`],
+      ['a://u:p@h b://v:q@i', `a://${R}@h b://${R}@i`],
+      ['a1+b-c.d://u:p@h', `a1+b-c.d://${R}@h`],
+      ['see http://u:p@a and https://v:q@b end', `see http://${R}@a and https://${R}@b end`],
+      ['amqp://user:pa%ss@h/v', `amqp://${R}@h/v`],
+      // No userinfo: untouched.
+      ['http://host/noauth', 'http://host/noauth'],
+      ['a://u@h', 'a://u@h'],
+      ['a:/u:p@h', 'a:/u:p@h'],
+      ['://u:p@h', '://u:p@h'],
+      // A scheme longer than any bound still redacts (no length cap introduced).
+      ['x'.repeat(200) + '://u:p@h', 'x'.repeat(200) + `://${R}@h`],
+      ['http://' + 'u'.repeat(3000) + ':p@h', `http://${R}@h`],
+    ];
+    for (const [input, expected] of cases) {
+      assert.strictEqual(redactValue(input), expected, input.slice(0, 60));
+    }
+    // Long strings with no userinfo stay verbatim (identity preserved).
+    const plain = 'x'.repeat(50000);
+    assert.strictEqual(redactValue(plain), plain);
+  });
+
+  console.log(`\n  ${passed} passed, ${failed} failed\n`);
+  process.exit(failed > 0 ? 1 : 0);
+}
+
+main().catch((e) => {
+  console.error('Test runner error:', e);
+  process.exit(1);
+});

@@ -72,39 +72,53 @@ debugTool('get_installed_packages', 'List installed npm packages from package.js
 })(
   async function getInstalledPackages({ prefix }) {
     const path = require('path');
-    const fs = require('fs');
+    const fsp = require('fs').promises;
     let packages = [];
 
-    // Read from node_modules
+    // Read from node_modules on the libuv thread pool (M8: the scan used to be
+    // readdirSync/existsSync/readFileSync, blocking the event loop for the
+    // whole tree - about 50 ms for 125 packages, linear in the package count).
     const cwd = process.cwd();
     const nmPath = path.join(cwd, 'node_modules');
 
     try {
-      if (fs.existsSync(nmPath)) {
-        const entries = fs.readdirSync(nmPath);
+      let entries = null;
+      try {
+        entries = await fsp.readdir(nmPath);
+      } catch (e) {
+        entries = null; // no node_modules here
+      }
+      if (entries) {
+        const queue = [];
         for (const entry of entries) {
           if (entry.startsWith('.')) continue;
           if (entry.startsWith('@')) {
-            const scopedPath = path.join(nmPath, entry);
-            for (const scoped of fs.readdirSync(scopedPath)) {
-              const pkgJsonPath = path.join(scopedPath, scoped, 'package.json');
-              if (fs.existsSync(pkgJsonPath)) {
-                try {
-                  const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
-                  packages.push({ name: `${entry}/${scoped}`, version: pkg.version });
-                } catch (e) {}
-              }
+            let scoped = [];
+            try {
+              scoped = await fsp.readdir(path.join(nmPath, entry));
+            } catch (e) {
+              scoped = [];
             }
+            for (const name of scoped) queue.push(`${entry}/${name}`);
           } else {
-            const pkgJsonPath = path.join(nmPath, entry, 'package.json');
-            if (fs.existsSync(pkgJsonPath)) {
-              try {
-                const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
-                packages.push({ name: entry, version: pkg.version });
-              } catch (e) {}
-            }
+            queue.push(entry);
           }
         }
+
+        // Bounded concurrency: a monorepo can hold thousands of packages, and
+        // one pending read per package would hit the descriptor limit.
+        const CONCURRENCY = 32;
+        let next = 0;
+        const worker = async () => {
+          while (next < queue.length) {
+            const name = queue[next++];
+            try {
+              const pkg = JSON.parse(await fsp.readFile(path.join(nmPath, name, 'package.json'), 'utf8'));
+              packages.push({ name, version: pkg.version });
+            } catch (e) {}
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
       }
     } catch (e) {
       return { error: e.message };
