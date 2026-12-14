@@ -1,0 +1,12 @@
+*.db
+*.log
+*.pyc
+.DS_Store
+.env
+.env.local
+__pycache__/
+demo-recordings/
+node_modules/
+npm-debug.log*
+page-tests/page.html
+scripts/m8-key-dump.js
