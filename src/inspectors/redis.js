@@ -201,56 +201,100 @@ function parseRedisInfo(raw) {
 
 // ── get_redis_latency ─────────────────────────────────────────────
 debugTool('get_redis_latency', 'Measure Redis PING latency over 1-50 samples (default 10; 2 s per PING, 10 s total budget), reporting min/avg/max in milliseconds', {
-  client_name: { type: 'string', description: 'Specific registered client name. If omitted, uses the first registered client.', required: false },
-  samples: { type: 'integer', description: 'Number of PING samples, clamped to 1-50 (default: 10).', required: false },
+  client_name: { type: 'string', description: 'Only this client. If omitted, every registered client is measured.', required: false },
+  samples: { type: 'integer', description: 'Number of PING samples per client, clamped to 1-50 (default 10).', required: false },
 })(
   async function getRedisLatency({ client_name, samples }, signal) {
-    const client = resolveClient(client_name);
-    if (!client) {
-      return { error: redisClients.size === 0 ? 'No Redis clients registered' : `Client "${client_name}" not found` };
-    }
-
     let n = Number(samples);
     if (!Number.isFinite(n) || n <= 0) n = DEFAULT_LATENCY_SAMPLES;
     n = Math.min(Math.max(Math.floor(n), 1), MAX_LATENCY_SAMPLES);
 
-    const latencies = [];
+    const targets = (client_name ? [[client_name, redisClients.get(client_name)]] : [...redisClients])
+      .filter(([, c]) => c);
+
+    if (targets.length === 0) {
+      const registered = redisClients.size ? [...redisClients.keys()].join(', ') : 'none';
+      const message = redisClients.size === 0
+        ? 'No Redis clients registered. Call registerRedisClient(name, client) first.'
+        : `Redis client "${client_name}" is not registered (registered: ${registered}).`;
+      return {
+        error: redisClients.size === 0 ? 'No Redis clients registered' : `Client "${client_name}" not found`,
+        client_count: redisClients.size,
+        clients: [],
+        message,
+      };
+    }
+
+    // One budget for every client: 2 s per PING at most, the total budget overall.
     const budgetStart = Date.now();
+    const measured = [];
 
-    for (let i = 0; i < n; i++) {
-      const remaining = _sources.latencyBudgetMs - (Date.now() - budgetStart);
-      if (remaining <= 0) break;
-      const start = process.hrtime.bigint();
-      try {
-        await raceWithTimeout(
-          executeCommand(client, 'PING'),
-          Math.min(_sources.pingTimeoutMs, remaining),
-          'Redis PING',
-          signal
-        );
-      } catch (e) {
-        return { error: `PING failed: ${e.message}` };
+    for (const [name, client] of targets) {
+      const latencies = [];
+      let failed = 0;
+      let lastError = null;
+      let budgetExceeded = false;
+
+      for (let i = 0; i < n; i++) {
+        const remaining = _sources.latencyBudgetMs - (Date.now() - budgetStart);
+        if (remaining <= 0) {
+          budgetExceeded = true;
+          break;
+        }
+        const start = process.hrtime.bigint();
+        try {
+          await raceWithTimeout(
+            executeCommand(client, 'PING'),
+            Math.min(_sources.pingTimeoutMs, remaining),
+            'Redis PING',
+            signal
+          );
+        } catch (e) {
+          // A PING that timed out or failed ends this client's measurement at once:
+          // hammering a hung client for the rest of the samples tells nothing new.
+          failed++;
+          lastError = e.message;
+          break;
+        }
+        const elapsedNs = Number(process.hrtime.bigint() - start);
+        latencies.push(elapsedNs / 1e6); // convert to ms
       }
-      const elapsedNs = Number(process.hrtime.bigint() - start);
-      latencies.push(elapsedNs / 1e6); // convert to ms
+
+      latencies.sort((a, b) => a - b);
+      const count = latencies.length;
+      const sum = latencies.reduce((a, b) => a + b, 0);
+      measured.push({
+        name,
+        samples: count,
+        successful_pings: count,
+        failed_pings: failed,
+        min_ms: count > 0 ? +latencies[0].toFixed(3) : null,
+        avg_ms: count > 0 ? +(sum / count).toFixed(3) : null,
+        max_ms: count > 0 ? +latencies[count - 1].toFixed(3) : null,
+        p50_ms: count > 0 ? +latencies[Math.floor(count * 0.5)].toFixed(3) : null,
+        error: lastError,
+        budget_exceeded: budgetExceeded,
+      });
     }
 
-    if (latencies.length === 0) {
-      return { error: `Redis latency budget of ${_sources.latencyBudgetMs} ms exhausted` };
-    }
-
-    latencies.sort((a, b) => a - b);
-    const count = latencies.length;
-    const sum = latencies.reduce((a, b) => a + b, 0);
-
-    return {
-      client: client_name || firstClientName(),
-      samples: count,
-      min_ms: +latencies[0].toFixed(3),
-      avg_ms: +(sum / count).toFixed(3),
-      max_ms: +latencies[count - 1].toFixed(3),
-      p50_ms: +latencies[Math.floor(count * 0.5)].toFixed(3),
+    // The keys that stay describe the first measured client (the one asked for, or the first registered).
+    const first = measured[0];
+    const result = {
+      client: first.name,
+      samples: first.samples,
+      min_ms: first.min_ms,
+      avg_ms: first.avg_ms,
+      max_ms: first.max_ms,
+      p50_ms: first.p50_ms,
+      client_count: redisClients.size,
+      clients: measured,
+      message: null,
     };
+    if (first.samples === 0) {
+      if (first.budget_exceeded) result.error = `Redis latency budget of ${_sources.latencyBudgetMs} ms exhausted`;
+      else if (first.error) result.error = `PING failed: ${first.error}`;
+    }
+    return result;
   }
 );
 

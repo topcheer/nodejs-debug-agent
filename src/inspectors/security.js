@@ -101,11 +101,15 @@ debugTool('get_active_sessions', 'List active sessions from registered session s
   store_name: { type: 'string', description: 'Specific session store name. If omitted, queries all registered stores.', required: false },
 })(
   async function getActiveSessions({ store_name }) {
-    const stores = store_name ? [[store_name, sessionStores.get(store_name)]] : [...sessionStores];
-    const valid = stores.filter(([name, s]) => s);
+    const requested = store_name ? [[store_name, sessionStores.get(store_name)]] : [...sessionStores];
+    const valid = requested.filter(([name, s]) => s);
 
     if (valid.length === 0) {
-      return { status: 'No session stores registered. Call registerSessionStore(name, store) first.' };
+      const registered = sessionStores.size ? [...sessionStores.keys()].join(', ') : 'none';
+      const message = store_name
+        ? `Session store "${store_name}" is not registered (registered: ${registered}). Call registerSessionStore(name, store) to register one.`
+        : 'No session stores registered. Call registerSessionStore(name, store) first.';
+      return { status: message, total_sessions: 0, stores: [], message };
     }
 
     const results = [];
@@ -113,13 +117,15 @@ debugTool('get_active_sessions', 'List active sessions from registered session s
     for (const [name, store] of valid) {
       try {
         const sessions = await getSessionsFromStore(store);
-        results.push({ store: name, session_count: sessions.length, sessions });
+        results.push({ store: name, name, active_count: sessions.length, session_count: sessions.length, sessions, error: null });
       } catch (e) {
-        results.push({ store: name, error: e.message });
+        results.push({ store: name, name, active_count: null, session_count: null, sessions: null, error: e.message });
       }
     }
 
-    return { store_count: results.length, stores: results };
+    const totalSessions = results.reduce((sum, r) => sum + (r.active_count || 0), 0);
+
+    return { store_count: results.length, total_sessions: totalSessions, stores: results, message: null };
   }
 );
 

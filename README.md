@@ -223,7 +223,7 @@ app.use((req, res, next) => {
 |------|-------------|
 | `get_redis_info` | Redis server info: memory, connected clients, role |
 | `get_redis_pool_stats` | Get Redis connection pool/client stats for all registered ioredis or node-redis clients (connection name, host, port, status) |
-| `get_redis_latency` | Measure Redis PING latency over 10 samples, reporting min/avg/max in milliseconds |
+| `get_redis_latency` | Measure Redis PING latency per registered client (`client_name`, `samples` 1-50, default 10): samples, successful/failed pings, min/avg/max/P50 in milliseconds, budget flag, and a message when nothing is registered |
 | `get_redis_db_size` | Execute the Redis DBSIZE command to get the total number of keys in the current database |
 
 ### Express Routes Inspector
@@ -474,7 +474,7 @@ connections".
 |------|-------------|
 | `get_auth_config` | List registered authentication configurations (passport strategies, JWT config, session settings). Also auto-discovers passport strategies from require.cache. |
 | `get_cors_config` | CORS policy in effect: a policy registered with `registerCorsConfig(name, cfg)`, a `cors` middleware in a registered Express app (recognised by name, options not exposed), else the agent's own policy; the agent's policy is always under `node.agent_cors` |
-| `get_active_sessions` | List active sessions from registered session stores (express-session, cookie-session). Returns hashed session ID (first 8 hex chars of SHA-256), user info, creation time, and expiry. |
+| `get_active_sessions` | List active sessions from registered session stores (`store_name`; express-session, cookie-session): per store `name`, `active_count`, `sessions` (hashed session ID: first 8 hex chars of SHA-256, user, creation, expiry) or `error`, `total_sessions`, and a message when nothing is registered |
 | `get_api_keys` | List registered API keys (masked as `"[REDACTED]"`) for debugging auth issues. |
 
 ### WebSocket Inspector

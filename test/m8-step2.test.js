@@ -390,6 +390,93 @@ async function main() {
     }
   });
 
+  // ---------- get_active_sessions (security.js) ----------
+  const { registerSessionStore, sessionStores } = require('../src/inspectors/security');
+
+  await test('M8 step 2 get_active_sessions: no store returns every common key; a registered store gets name, active_count and sessions', async () => {
+    const saved = new Map(sessionStores);
+    sessionStores.clear();
+    try {
+      const res = await through('get_active_sessions');
+      assertKeys(res, commonKeys('get_active_sessions', ['total_sessions', 'stores', 'message']), 'get_active_sessions');
+      assert.strictEqual(res.total_sessions, 0);
+      assert.deepStrictEqual(res.stores, []);
+      assert.ok(typeof res.message === 'string' && /registerSessionStore/.test(res.message), res.message);
+      assert.strictEqual(typeof res.status, 'string', 'the status key stays');
+
+      registerSessionStore('m8_store', { sessions: { sid_a: { user: { id: 1 }, cookie: { expires: '2030-01-01T00:00:00.000Z' } } } });
+      const withStore = await through('get_active_sessions');
+      assert.strictEqual(withStore.total_sessions, 1);
+      assert.strictEqual(withStore.message, null);
+      assert.strictEqual(withStore.stores.length, 1);
+      const entry = withStore.stores[0];
+      assert.strictEqual(entry.name, 'm8_store');
+      assert.strictEqual(entry.store, 'm8_store', 'the store key stays');
+      assert.strictEqual(entry.active_count, 1);
+      assert.strictEqual(entry.session_count, 1, 'the session_count key stays');
+      assert.ok(Array.isArray(entry.sessions) && entry.sessions.length === 1);
+      assert.strictEqual(entry.sessions[0].session_id.length, 8, 'session ids stay hashed');
+      assert.ok('error' in entry);
+      const missing = await through('get_active_sessions', { store_name: 'm8_no_such_store' });
+      assert.ok(/m8_no_such_store/.test(missing.message) && /m8_store/.test(missing.message), missing.message);
+    } finally {
+      sessionStores.clear();
+      for (const [k, v] of saved) sessionStores.set(k, v);
+    }
+  });
+
+  // ---------- get_redis_latency (redis.js) ----------
+  const { registerRedisClient, redisClients } = require('../src/inspectors/redis');
+
+  function fakeIoredis() {
+    return { constructor: { name: 'Redis' }, async ping() { return 'PONG'; } };
+  }
+
+  await test('M8 step 2 get_redis_latency: no client returns every common key; a registered client is measured per client with the existing top-level keys kept', async () => {
+    const saved = new Map(redisClients);
+    redisClients.clear();
+    try {
+      const res = await through('get_redis_latency');
+      assertKeys(res, commonKeys('get_redis_latency', ['client_count', 'clients', 'message']), 'get_redis_latency');
+      assert.strictEqual(res.client_count, 0);
+      assert.deepStrictEqual(res.clients, []);
+      assert.ok(typeof res.message === 'string' && /registerRedisClient/.test(res.message), res.message);
+      assert.strictEqual(typeof res.error, 'string', 'the error key stays with nothing registered');
+
+      registerRedisClient('m8_redis', fakeIoredis());
+      registerRedisClient('m8_redis_b', fakeIoredis());
+      const withClients = await through('get_redis_latency', { samples: 3 });
+      assert.strictEqual(withClients.client_count, 2);
+      assert.strictEqual(withClients.clients.length, 2, 'every registered client is measured when client_name is omitted');
+      assert.strictEqual(withClients.message, null);
+      for (const c of withClients.clients) {
+        for (const k of ['name', 'samples', 'successful_pings', 'failed_pings', 'min_ms', 'avg_ms', 'max_ms', 'error', 'budget_exceeded']) {
+          assert.ok(k in c, `clients[] misses ${k}`);
+        }
+        assert.strictEqual(c.samples, 3);
+        assert.strictEqual(c.successful_pings, 3);
+        assert.strictEqual(c.failed_pings, 0);
+        assert.strictEqual(c.error, null);
+        assert.strictEqual(c.budget_exceeded, false);
+        assert.strictEqual(typeof c.min_ms, 'number');
+        assert.ok(c.min_ms <= c.avg_ms && c.avg_ms <= c.max_ms);
+      }
+      for (const k of ['client', 'samples', 'min_ms', 'avg_ms', 'max_ms', 'p50_ms']) {
+        assert.ok(k in withClients, `existing top-level key ${k} stays`);
+      }
+      const one = await through('get_redis_latency', { client_name: 'm8_redis_b', samples: 2 });
+      assert.strictEqual(one.client_count, 2, 'client_count counts the registered clients');
+      assert.deepStrictEqual(one.clients.map((c) => c.name), ['m8_redis_b']);
+      assert.strictEqual(one.client, 'm8_redis_b');
+      const missing = await through('get_redis_latency', { client_name: 'm8_no_such_client' });
+      assert.ok(/m8_no_such_client/.test(missing.message), missing.message);
+      assert.strictEqual(typeof missing.error, 'string', 'the error key stays for an unknown client');
+    } finally {
+      redisClients.clear();
+      for (const [k, v] of saved) redisClients.set(k, v);
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
