@@ -412,8 +412,8 @@ connections".
 | Tool | Description |
 |------|-------------|
 | `get_pool_details` | Detailed DB pool stats (pool size, active, idle, waiting, max) |
-| `detect_pool_leaks` | Heuristic leak detection (growing pool, high wait ratio, saturation) |
-| `get_pool_wait_stats` | Connection acquire wait stats (avg, P95, max wait, timeout count) |
+| `detect_pool_leaks` | Heuristic leak check per registered pool (`pool_name`, `threshold_seconds` default 30): issues, a risk level (`none`/`low`/`elevated`/`high`) and pool stats; `long_held_connections` is null in Node (no checkout-time instrumentation) |
+| `get_pool_wait_stats` | Connection acquire wait stats per registered pool (`pool_name`): samples, wait count, avg/min/max, P95 (null under 20 samples), threads waiting, plus Node's P50/P90/P99 and a live acquire timing |
 
 ### CPU Profiler Inspector
 | Tool | Description |

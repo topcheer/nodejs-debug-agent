@@ -204,21 +204,35 @@ debugTool('get_pool_details', 'Get deep connection pool statistics for registere
 );
 
 // ── detect_pool_leaks ────────────────────────────────────────────
-debugTool('detect_pool_leaks', 'Heuristic detection of connection pool leaks. Checks for: connections held longer than 30s, waiting queue growing, idle connections below max for extended periods. Reports potential leaks and warnings.', {
+debugTool('detect_pool_leaks', 'Heuristic leak check of each registered connection pool: near capacity, growing wait queue, no idle connections, exhausted pool; reports issues per pool and a risk level', {
   pool_name: { type: 'string', description: 'Specific pool name to check. If omitted, checks all registered pools.', required: false },
+  threshold_seconds: { type: 'number', description: 'How long a connection may be checked out before it counts as long held (default 30). Node has no checkout-time instrumentation, so long_held_connections is always null.', required: false },
 })(
-  async function detectPoolLeaks({ pool_name }) {
+  async function detectPoolLeaks({ pool_name, threshold_seconds }) {
     // Auto-discover if none registered
     if (pools.size === 0) {
       autoDiscoverPools();
     }
+
+    const requested = Number(threshold_seconds);
+    const threshold = Number.isFinite(requested) && requested > 0 ? requested : 30;
 
     const poolsToCheck = pool_name
       ? [[pool_name, pools.get(pool_name)]].filter(([, p]) => p)
       : [...pools.entries()];
 
     if (poolsToCheck.length === 0) {
-      return { status: 'No connection pools registered. Call registerPool(name, poolObj) first.' };
+      const message = 'No connection pools registered. Call registerPool(name, poolObj) first.';
+      return {
+        status: message,
+        leak_detected: false,
+        threshold_seconds: threshold,
+        pool_count: 0,
+        pools_checked: 0,
+        total_issues: 0,
+        pools: [],
+        message,
+      };
     }
 
     const results = [];
@@ -284,13 +298,23 @@ debugTool('detect_pool_leaks', 'Heuristic detection of connection pool leaks. Ch
       }
 
       const hasIssues = issues.length > 0;
+      // M8 contract risk level: the worst issue decides (critical -> high, warning -> elevated, info -> low).
+      const riskLevel = issues.some((i) => i.severity === 'critical')
+        ? 'high'
+        : issues.some((i) => i.severity === 'warning')
+          ? 'elevated'
+          : hasIssues ? 'low' : 'none';
       results.push({
         name,
         type: stats.type,
         stats: { total, idle, active, waiting, max },
         leak_detected: hasIssues && issues.some(i => i.type === 'pool_exhausted' || i.type === 'wait_queue_growing'),
-        issue_count: issues.length,
+        risk_level: riskLevel,
         issues,
+        // Node has no checkout-time instrumentation (the drivers do not report when a
+        // connection was taken), so no long-held connection can be named.
+        long_held_connections: null,
+        issue_count: issues.length,
         status: hasIssues ? 'potential_issues' : 'healthy',
       });
     }
@@ -303,8 +327,10 @@ debugTool('detect_pool_leaks', 'Heuristic detection of connection pool leaks. Ch
       pools_checked: results.length,
       total_issues: totalIssues,
       leak_detected: leaksDetected,
+      threshold_seconds: threshold,
       status: leaksDetected ? 'leaks_detected' : totalIssues > 0 ? 'warnings' : 'healthy',
       pools: results,
+      message: null,
     };
   }
 );
@@ -320,8 +346,12 @@ debugTool('get_pool_wait_stats', 'Get connection acquire wait time statistics fo
       : [...pools.entries()];
 
     if (poolsToMeasure.length === 0) {
+      const message = 'No connection pools registered. Call registerPool(name, poolObj) first.';
       return {
-        status: 'No connection pools registered. Call registerPool(name, poolObj) first.',
+        status: message,
+        pool_count: 0,
+        pools: [],
+        message,
       };
     }
 
@@ -370,17 +400,27 @@ debugTool('get_pool_wait_stats', 'Get connection acquire wait time statistics fo
       // Compute stats
       const samples = stats.samples;
       const sorted = [...samples].sort((a, b) => a - b);
+      const measured = sorted.length > 0;
       const waitStats = {
         name,
+        // M8 contract keys
+        sample_count: samples.length,
+        wait_count: stats.total_waits,
+        avg_wait_ms: measured ? +(stats.total_wait_ms / stats.total_waits).toFixed(2) : null,
+        min_wait_ms: measured ? sorted[0] : null,
+        max_wait_ms: measured ? sorted[sorted.length - 1] : null,
+        // Null under 20 samples: a 95th percentile of fewer samples is noise.
+        p95_wait_ms: sorted.length >= 20 ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null,
+        timeout_count: null, // the drivers do not report acquire timeouts
+        threads_waiting: poolStats.waiting !== undefined && poolStats.waiting !== null ? poolStats.waiting : null,
+        estimated: false, // every figure comes from a timed acquire, not from an average of other figures
+        message: measured ? null : 'The pool exposes no connect, getConnection or acquire, so no wait could be measured.',
+        // Node keys that stay
         current_acquire_ms: liveAcquireMs,
         total_acquires: stats.total_waits,
-        min_wait_ms: sorted.length > 0 ? sorted[0] : null,
-        max_wait_ms: sorted.length > 0 ? sorted[sorted.length - 1] : null,
-        avg_wait_ms: sorted.length > 0 ? +(stats.total_wait_ms / stats.total_waits).toFixed(2) : null,
-        p50_wait_ms: sorted.length > 0 ? sorted[Math.floor(sorted.length * 0.5)] : null,
-        p90_wait_ms: sorted.length > 0 ? sorted[Math.floor(sorted.length * 0.9)] : null,
-        p99_wait_ms: sorted.length > 0 ? sorted[Math.floor(sorted.length * 0.99)] : null,
-        sample_count: samples.length,
+        p50_wait_ms: measured ? sorted[Math.floor(sorted.length * 0.5)] : null,
+        p90_wait_ms: measured ? sorted[Math.floor(sorted.length * 0.9)] : null,
+        p99_wait_ms: measured ? sorted[Math.floor(sorted.length * 0.99)] : null,
       };
 
       // Include current pool state
@@ -400,6 +440,7 @@ debugTool('get_pool_wait_stats', 'Get connection acquire wait time statistics fo
     return {
       pool_count: results.length,
       pools: results,
+      message: null,
     };
   }
 );

@@ -297,6 +297,99 @@ async function main() {
     assert.ok(!/CORS/i.test(tool.description), 'the description no longer promises CORS config');
   });
 
+  // ==================== Step 2: existing tools add the common keys ====================
+
+  // ---------- detect_pool_leaks + get_pool_wait_stats (pool.js) ----------
+  const { registerPool, pools } = require('../src/inspectors/pool');
+
+  function fakePgPool(overrides = {}) {
+    return {
+      totalCount: 10,
+      idleCount: 0,
+      waitingCount: 7,
+      options: { max: 10, idleTimeoutMillis: 1000 },
+      async connect() { return { release() {} }; },
+      ...overrides,
+    };
+  }
+
+  await test('M8 step 2 detect_pool_leaks: default arguments with no pool return every common key; the threshold is echoed; a registered pool gets the contract entry', async () => {
+    const saved = new Map(pools);
+    pools.clear();
+    try {
+      const res = await through('detect_pool_leaks');
+      assertKeys(res, commonKeys('detect_pool_leaks', ['leak_detected', 'threshold_seconds', 'pools', 'message']), 'detect_pool_leaks');
+      assert.strictEqual(res.leak_detected, false);
+      assert.strictEqual(res.threshold_seconds, 30);
+      assert.deepStrictEqual(res.pools, []);
+      assert.ok(typeof res.message === 'string' && /registerPool/.test(res.message), res.message);
+      assert.strictEqual(typeof res.status, 'string', 'the status key stays');
+      assert.strictEqual(res.pool_count, 0);
+      assert.strictEqual(res.pools_checked, 0);
+      assert.strictEqual(res.total_issues, 0);
+
+      const custom = await through('detect_pool_leaks', { threshold_seconds: 45 });
+      assert.strictEqual(custom.threshold_seconds, 45);
+
+      registerPool('m8_leak_pool', fakePgPool());
+      const withPool = await through('detect_pool_leaks');
+      assert.strictEqual(withPool.leak_detected, true);
+      assert.strictEqual(withPool.message, null);
+      assert.strictEqual(withPool.pools.length, 1);
+      const entry = withPool.pools[0];
+      for (const k of ['name', 'leak_detected', 'risk_level', 'issues', 'long_held_connections', 'stats']) {
+        assert.ok(k in entry, `pools[0] misses ${k}`);
+      }
+      assert.strictEqual(entry.name, 'm8_leak_pool');
+      assert.strictEqual(entry.leak_detected, true);
+      assert.ok(['none', 'low', 'elevated', 'high'].includes(entry.risk_level));
+      assert.strictEqual(entry.long_held_connections, null, 'Node has no checkout-time instrumentation');
+      assert.deepStrictEqual(Object.keys(entry.stats).sort(), ['active', 'idle', 'max', 'total', 'waiting']);
+      assert.ok(Array.isArray(entry.issues) && entry.issues.every((i) => 'type' in i && 'severity' in i && 'message' in i));
+      assert.strictEqual(typeof entry.type, 'string', 'existing keys stay');
+      assert.strictEqual(typeof entry.issue_count, 'number');
+      assert.strictEqual(typeof entry.status, 'string');
+    } finally {
+      pools.clear();
+      for (const [k, v] of saved) pools.set(k, v);
+    }
+  });
+
+  await test('M8 step 2 get_pool_wait_stats: default arguments with no pool return every common key; a registered pool gets the contract entry', async () => {
+    const saved = new Map(pools);
+    pools.clear();
+    try {
+      const res = await through('get_pool_wait_stats');
+      assertKeys(res, commonKeys('get_pool_wait_stats', ['pool_count', 'pools', 'message']), 'get_pool_wait_stats');
+      assert.strictEqual(res.pool_count, 0);
+      assert.deepStrictEqual(res.pools, []);
+      assert.ok(typeof res.message === 'string' && /registerPool/.test(res.message), res.message);
+      assert.strictEqual(typeof res.status, 'string', 'the status key stays');
+
+      registerPool('m8_wait_pool', fakePgPool());
+      const withPool = await through('get_pool_wait_stats');
+      assert.strictEqual(withPool.pool_count, 1);
+      assert.strictEqual(withPool.message, null);
+      const entry = withPool.pools[0];
+      for (const k of ['name', 'sample_count', 'wait_count', 'avg_wait_ms', 'min_wait_ms', 'max_wait_ms', 'p95_wait_ms', 'timeout_count', 'threads_waiting', 'estimated', 'message']) {
+        assert.ok(k in entry, `pools[0] misses ${k}`);
+      }
+      assert.strictEqual(entry.sample_count, 1, 'one live acquire was measured');
+      assert.strictEqual(entry.wait_count, 1);
+      assert.strictEqual(typeof entry.avg_wait_ms, 'number');
+      assert.strictEqual(entry.p95_wait_ms, null, 'null under 20 samples');
+      assert.strictEqual(entry.threads_waiting, 7, 'the queue length the pool reports');
+      assert.strictEqual(entry.estimated, false);
+      assert.strictEqual(entry.message, null);
+      for (const k of ['current_acquire_ms', 'total_acquires', 'p50_wait_ms', 'p90_wait_ms', 'p99_wait_ms', 'pool_state']) {
+        assert.ok(k in entry, `existing per-pool key ${k} stays`);
+      }
+    } finally {
+      pools.clear();
+      for (const [k, v] of saved) pools.set(k, v);
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
