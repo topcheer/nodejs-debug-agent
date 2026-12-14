@@ -1,3 +1,4 @@
+# npm 有这个文件时不再看 .gitignore：往 .gitignore 加规则时要同步到这里（这个文件为了不随包发布 scripts/m8-key-dump.js 而加，内容 = .gitignore 的规则 + 该脚本）。
 *.db
 *.log
 *.pyc
