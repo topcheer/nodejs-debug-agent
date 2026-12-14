@@ -725,6 +725,139 @@ async function main() {
     assert.strictEqual(def.filters.limit, 50, 'the default limit is 50');
   });
 
+  // ==================== Step 3: CPU profile family rework ====================
+
+  const CPU_START_KEYS = ['status', 'active', 'duration_seconds', 'started_at', 'message', 'error'];
+  const CPU_STOP_KEYS = ['status', 'elapsed_seconds', 'total_samples', 'top_functions'];
+  const CPU_TOP_KEYS = ['count', 'sort_by', 'functions'];
+  const CPU_ENTRY_KEYS = ['function', 'file', 'line', 'self_ms', 'total_ms', 'samples', 'calls'];
+
+  await test('M8 step 3 CPU: stop_cpu_profile and get_top_functions with no profile answer every common key and keep the error key', async () => {
+    const stop = await through('stop_cpu_profile');
+    assertKeys(stop, commonKeys('stop_cpu_profile', CPU_STOP_KEYS), 'stop_cpu_profile');
+    assert.strictEqual(stop.status, 'not_running');
+    assert.strictEqual(stop.elapsed_seconds, null);
+    assert.strictEqual(stop.total_samples, null);
+    assert.strictEqual(stop.top_functions, null);
+    assert.ok(typeof stop.error === 'string', 'the error key stays when there is no profile');
+    assert.strictEqual(stop.total_nodes, 0, 'total_nodes stays');
+    assert.strictEqual(stop.profiled_functions, 0, 'profiled_functions stays');
+    assert.ok(typeof stop.message === 'string' && /start_cpu_profile/.test(stop.message), stop.message);
+
+    const top = await through('get_top_functions');
+    assertKeys(top, commonKeys('get_top_functions', CPU_TOP_KEYS), 'get_top_functions');
+    assert.strictEqual(top.count, 0);
+    assert.strictEqual(top.sort_by, null);
+    assert.strictEqual(top.functions, null);
+    assert.ok(typeof top.error === 'string', 'the error key stays when there is no profile');
+    assert.strictEqual(top.total_functions, 0, 'total_functions stays');
+    assert.strictEqual(top.returned, 0, 'returned stays');
+  });
+
+  await test('M8 step 3 CPU: start_cpu_profile returns at once with the contract keys; a second call says already_running', async () => {
+    const t0 = Date.now();
+    const res = await through('start_cpu_profile', { duration_seconds: 3 });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1500, `start_cpu_profile blocked for ${elapsed} ms`);
+    assertKeys(res, commonKeys('start_cpu_profile', CPU_START_KEYS), 'start_cpu_profile');
+    assert.strictEqual(res.status, 'started');
+    assert.strictEqual(res.active, true);
+    assert.strictEqual(res.duration_seconds, 3);
+    assert.ok(RFC3339.test(res.started_at));
+    assert.ok(typeof res.message === 'string' && /stop_cpu_profile/.test(res.message), res.message);
+    assert.strictEqual(res.error, null);
+    assert.strictEqual(typeof res.profile_id, 'string', 'profile_id stays');
+    assert.strictEqual(res.sampling_interval_us, 100, 'sampling_interval_us stays');
+    assert.strictEqual(res.node.profile_id, res.profile_id);
+    assert.strictEqual(res.node.sampling_interval_us, 100);
+    assert.ok(res.node.coverage && typeof res.node.coverage === 'object');
+    assert.strictEqual(res.node.coverage.main_thread, true);
+    assert.ok(/worker/i.test(res.node.coverage.note), 'the note says what is not sampled');
+
+    try {
+      const again = await through('start_cpu_profile');
+      assert.strictEqual(again.status, 'already_running');
+      assert.strictEqual(again.active, true);
+      assert.strictEqual(again.started_at, res.started_at, 'the duration in effect is that of the running profile');
+      assert.strictEqual(again.duration_seconds, 3);
+      assert.strictEqual(again.error, null);
+      assert.strictEqual(again.profile_id, res.profile_id);
+    } finally {
+      const stop = await through('stop_cpu_profile');
+      assert.strictEqual(stop.status, 'stopped');
+      assertKeys(stop, CPU_STOP_KEYS, 'stop_cpu_profile (stopped)');
+      assert.strictEqual(typeof stop.elapsed_seconds, 'number');
+      assert.ok(stop.elapsed_seconds >= 0 && stop.elapsed_seconds < 3);
+      assert.strictEqual(typeof stop.total_samples, 'number');
+      assert.ok(Array.isArray(stop.top_functions));
+      assert.strictEqual(typeof stop.total_nodes, 'number');
+      assert.strictEqual(typeof stop.profiled_functions, 'number');
+      assert.ok('message' in stop && 'error' in stop);
+    }
+  });
+
+  await test('M8 step 3 CPU: the background profile samples the main thread and finishes on its own; stop then says completed; get_top_functions sorts as asked', async () => {
+    let running = true;
+    const workload = function m8Workload() {
+      const start = Date.now();
+      while (running && Date.now() - start < 30) {
+        let acc = 0;
+        for (let i = 0; i < 200000; i++) acc += i % 7;
+        if (acc < 0) console.log(acc);
+      }
+    };
+    const timer = setInterval(workload, 5);
+    try {
+      const started = await through('start_cpu_profile', { duration_seconds: 1 });
+      assert.strictEqual(started.status, 'started');
+      // Let the profile finish by itself (1 s), then read it.
+      await new Promise((r) => setTimeout(r, 1500));
+      const completed = await through('stop_cpu_profile');
+      assert.strictEqual(completed.status, 'completed');
+      assertKeys(completed, CPU_STOP_KEYS, 'stop_cpu_profile (completed)');
+      assert.ok(completed.elapsed_seconds >= 0.9 && completed.elapsed_seconds < 3, `elapsed ${completed.elapsed_seconds}`);
+      assert.ok(completed.total_samples > 0, 'the profile holds samples');
+      assert.ok(completed.top_functions.length > 0);
+      for (const f of completed.top_functions) {
+        for (const k of CPU_ENTRY_KEYS) assert.ok(k in f, `top_functions entry misses ${k}`);
+        assert.strictEqual(typeof f.function, 'string');
+        assert.ok(f.file === null || typeof f.file === 'string');
+        assert.ok(f.line === null || typeof f.line === 'number');
+        assert.ok(typeof f.self_ms === 'number' && typeof f.total_ms === 'number');
+        assert.ok(f.self_ms <= f.total_ms + 1e-6);
+        assert.ok(f.samples === null || typeof f.samples === 'number');
+        assert.strictEqual(f.calls, null, 'a V8 CPU profile counts no calls');
+      }
+      const names = completed.top_functions.map((f) => f.function);
+      assert.ok(completed.profiled_functions > 0 && names.length <= 20);
+
+      const bySelf = await through('get_top_functions', { sort_by: 'self', limit: 5 });
+      assertKeys(bySelf, CPU_TOP_KEYS, 'get_top_functions');
+      assert.strictEqual(bySelf.count, bySelf.functions.length);
+      assert.ok(bySelf.count <= 5);
+      assert.strictEqual(bySelf.sort_by, 'self');
+      for (let i = 1; i < bySelf.functions.length; i++) assert.ok(bySelf.functions[i - 1].self_ms >= bySelf.functions[i].self_ms);
+      assert.strictEqual(typeof bySelf.total_functions, 'number', 'total_functions stays');
+      assert.strictEqual(bySelf.returned, bySelf.count, 'returned stays');
+
+      const byTotal = await through('get_top_functions', { sort_by: 'total', limit: 5 });
+      assert.strictEqual(byTotal.sort_by, 'total');
+      for (let i = 1; i < byTotal.functions.length; i++) assert.ok(byTotal.functions[i - 1].total_ms >= byTotal.functions[i].total_ms);
+
+      const alias = await through('get_top_functions', { sort_by: 'selfTime' });
+      assert.strictEqual(alias.sort_by, 'self', 'the old camelCase sort names are accepted and echoed in the contract spelling');
+
+      const capped = await through('get_top_functions', { limit: 5000 });
+      assert.ok(capped.count <= 200, 'limit clamps to 200');
+      const bad = await through('get_top_functions', { sort_by: 'nope' });
+      assert.ok(typeof bad.error === 'string' && bad.count === 0 && bad.functions === null && typeof bad.message === 'string');
+      assert.ok(/m8Workload/.test(JSON.stringify((await through('get_top_functions', { sort_by: 'total', limit: 200 })).functions)), 'the workload that ran during the profile is in it');
+    } finally {
+      running = false;
+      clearInterval(timer);
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

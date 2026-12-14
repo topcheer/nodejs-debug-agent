@@ -3,287 +3,330 @@
 const inspector = require('inspector');
 const { debugTool } = require('../tool-registry');
 
-// --- CPU profiling state ---
-let profilingSession = null;
-let lastProfile = null;
-let profileTimer = null;
+// --- CPU profiling state (M8 contracts: start_cpu_profile, stop_cpu_profile, get_top_functions) ---
+// start_cpu_profile returns at once; the profile runs in the background for duration_seconds
+// or until stop_cpu_profile. The in-process inspector session of the main thread has no
+// Target domain, so worker_threads Workers (their own V8 isolate) cannot be sampled from
+// here: node.coverage says so instead of pretending.
+let profiling = null; // { session, profileId, startedAt, durationSeconds, samplingIntervalUs, timer, startedAtMs }
+let lastProfile = null; // { functions, elapsedSeconds, totalSamples, totalNodes, finishedAt, autoStopped, samplingIntervalUs }
+let profileCounter = 0;
 
 const MIN_PROFILE_DURATION_SECONDS = 1;
 const MAX_PROFILE_DURATION_SECONDS = 120;
 const DEFAULT_PROFILE_DURATION_SECONDS = 10;
+const DEFAULT_SAMPLING_INTERVAL_US = 100;
 
-/**
- * start_cpu_profile — Start V8 CPU profiling using the built-in inspector module.
- * Auto-stops after duration_seconds (clamped to 1-120 s).
- */
-debugTool('start_cpu_profile', 'Start V8 CPU profiling using the built-in inspector module (Profiler.start). Auto-stops after duration_seconds (clamped to 1-120 s). Returns profile ID.', {
-  duration_seconds: { type: 'integer', description: 'Duration in seconds before auto-stopping, clamped to 1-120 (default 10)', required: false },
-})(
-  async function startCpuProfile({ duration_seconds }) {
-    let duration = Number(duration_seconds);
-    if (!Number.isFinite(duration) || duration <= 0) duration = DEFAULT_PROFILE_DURATION_SECONDS;
-    duration = Math.min(Math.max(Math.floor(duration), MIN_PROFILE_DURATION_SECONDS), MAX_PROFILE_DURATION_SECONDS);
+const round3 = (n) => Math.round(n * 1000) / 1000;
 
-    if (profilingSession) {
-      return { error: 'CPU profiling already in progress. Call stop_cpu_profile first.' };
-    }
-
-    profilingSession = new inspector.Session();
-
-    try {
-      profilingSession.connect();
-
-      await new Promise((resolve, reject) => {
-        profilingSession.post('Profiler.enable', (err) => {
-          if (err) reject(err); else resolve();
-        });
-      });
-
-      await new Promise((resolve, reject) => {
-        profilingSession.post('Profiler.setSamplingInterval', { interval: 100 }, (err) => {
-          if (err) reject(err); else resolve();
-        });
-      });
-
-      await new Promise((resolve, reject) => {
-        profilingSession.post('Profiler.start', (err) => {
-          if (err) reject(err); else resolve();
-        });
-      });
-    } catch (e) {
-      try { profilingSession.disconnect(); } catch (_) {}
-      profilingSession = null;
-      return { error: `Failed to start profiling: ${e.message}` };
-    }
-
-    // Auto-stop after duration
-    profileTimer = setTimeout(async () => {
-      if (profilingSession) {
-        try {
-          const result = await stopProfiling();
-          lastProfile = result;
-        } catch (e) {
-          // Auto-stop failed silently
-        }
-      }
-    }, duration * 1000);
-    profileTimer.unref();
-
-    // Don't keep the process alive for the timer
-    if (profileTimer.unref) profileTimer.unref();
-
-    return {
-      status: 'profiling',
-      profile_id: 'current',
-      duration_seconds: duration,
-      sampling_interval_us: 100,
-      message: `CPU profiling started, will auto-stop in ${duration}s`,
-    };
+/** What this profile covers: the main thread, and why Workers are not in it. */
+function coverage() {
+  let workerCount = null;
+  try {
+    const cluster = require('./cluster');
+    if (cluster && cluster.liveWorkers instanceof Set) workerCount = cluster.liveWorkers.size;
+  } catch (e) {
+    workerCount = null;
   }
-);
+  return {
+    main_thread: true,
+    worker_threads: workerCount,
+    worker_threads_profiled: 0,
+    note: 'Only the main thread is sampled: worker_threads Workers run in their own V8 isolate and the in-process inspector session has no Target domain to attach to them. A Worker that loads the agent itself is profiled by its own instance.',
+  };
+}
 
-/**
- * Internal helper to stop profiling and parse the profile.
- */
-function stopProfiling() {
+function clampDuration(value) {
+  let duration = Number(value);
+  if (!Number.isFinite(duration) || duration <= 0) duration = DEFAULT_PROFILE_DURATION_SECONDS;
+  return Math.min(Math.max(Math.floor(duration), MIN_PROFILE_DURATION_SECONDS), MAX_PROFILE_DURATION_SECONDS);
+}
+
+function post(session, method, params) {
   return new Promise((resolve, reject) => {
-    if (!profilingSession) {
-      return reject(new Error('No active profiling session'));
-    }
-
-    profilingSession.post('Profiler.stop', (err, params) => {
-      try { profilingSession.disconnect(); } catch (_) {}
-      profilingSession = null;
-
-      if (err) return reject(err);
-      if (profileTimer) {
-        clearTimeout(profileTimer);
-        profileTimer = null;
-      }
-
-      const profile = params && params.profile;
-      if (!profile) return reject(new Error('No profile data returned'));
-
-      const functions = parseProfile(profile);
-      resolve({ profile, functions });
+    session.post(method, params || {}, (err, result) => {
+      if (err) reject(err); else resolve(result);
     });
   });
 }
 
 /**
- * Parse a V8 CPU profile into per-function stats.
+ * start_cpu_profile — start sampling the main thread and return at once (M8 contract).
+ */
+debugTool('start_cpu_profile', 'Start CPU sampling of the main thread in the background and return at once; it stops by itself after duration_seconds (1-120, default 10) or with stop_cpu_profile', {
+  duration_seconds: { type: 'integer', description: 'Duration in seconds before the profile stops by itself, clamped to 1-120 (default 10).', required: false },
+})(
+  async function startCpuProfile({ duration_seconds }) {
+    const duration = clampDuration(duration_seconds);
+
+    if (profiling) {
+      return {
+        status: 'already_running',
+        active: true,
+        duration_seconds: profiling.durationSeconds,
+        started_at: profiling.startedAt,
+        message: `A CPU profile started at ${profiling.startedAt} is already running; it stops by itself after ${profiling.durationSeconds} s or with stop_cpu_profile.`,
+        error: null,
+        profile_id: profiling.profileId,
+        sampling_interval_us: profiling.samplingIntervalUs,
+        node: { profile_id: profiling.profileId, sampling_interval_us: profiling.samplingIntervalUs, coverage: coverage() },
+      };
+    }
+
+    const samplingIntervalUs = DEFAULT_SAMPLING_INTERVAL_US;
+    profileCounter++;
+    const profileId = `cpu-${Date.now()}-${profileCounter}`;
+    const session = new inspector.Session();
+
+    try {
+      session.connect();
+      await post(session, 'Profiler.enable');
+      await post(session, 'Profiler.setSamplingInterval', { interval: samplingIntervalUs });
+      await post(session, 'Profiler.start');
+    } catch (e) {
+      try { session.disconnect(); } catch (_) {}
+      return {
+        status: 'error',
+        active: false,
+        duration_seconds: duration,
+        started_at: null,
+        message: null,
+        error: `Failed to start profiling: ${e.message}`,
+        profile_id: null,
+        sampling_interval_us: samplingIntervalUs,
+        node: { profile_id: null, sampling_interval_us: samplingIntervalUs, coverage: coverage() },
+      };
+    }
+
+    const startedAtMs = Date.now();
+    profiling = { session, profileId, startedAt: new Date(startedAtMs).toISOString(), startedAtMs, durationSeconds: duration, samplingIntervalUs, timer: null };
+
+    // The profile runs in the background: it stops by itself after the duration.
+    profiling.timer = setTimeout(() => {
+      finishProfile(true).catch(() => {
+        // Auto-stop failed: a later stop_cpu_profile reports it
+      });
+    }, duration * 1000);
+    if (profiling.timer.unref) profiling.timer.unref();
+
+    return {
+      status: 'started',
+      active: true,
+      duration_seconds: duration,
+      started_at: profiling.startedAt,
+      message: `CPU profiling runs in the background and stops by itself in ${duration} s (or with stop_cpu_profile). Only the main thread is sampled; see node.coverage.`,
+      error: null,
+      profile_id: profileId,
+      sampling_interval_us: samplingIntervalUs,
+      node: { profile_id: profileId, sampling_interval_us: samplingIntervalUs, coverage: coverage() },
+    };
+  }
+);
+
+/**
+ * Stop the running profile (or let the timer finish it) and keep the parsed result.
+ */
+async function finishProfile(autoStopped) {
+  if (!profiling) return lastProfile;
+  const current = profiling;
+  profiling = null;
+  if (current.timer) {
+    clearTimeout(current.timer);
+    current.timer = null;
+  }
+  const elapsedSeconds = round3((Date.now() - current.startedAtMs) / 1000);
+  let profile;
+  try {
+    const result = await post(current.session, 'Profiler.stop');
+    profile = result && result.profile;
+  } finally {
+    try { current.session.disconnect(); } catch (_) {}
+  }
+  if (!profile) throw new Error('No profile data returned');
+  const functions = parseProfile(profile);
+  const totalSamples = (profile.samples || []).length;
+  lastProfile = {
+    profileId: current.profileId,
+    functions,
+    elapsedSeconds,
+    totalSamples,
+    totalNodes: (profile.nodes || []).length,
+    finishedAt: new Date().toISOString(),
+    autoStopped: !!autoStopped,
+    samplingIntervalUs: current.samplingIntervalUs,
+  };
+  return lastProfile;
+}
+
+/**
+ * Parse a V8 CPU profile into per-function rows (the contract's entry shape; V8's
+ * camelCase fields stay next to it). self_ms / total_ms come from timeDeltas (microseconds).
  */
 function parseProfile(profile) {
   const nodes = profile.nodes || [];
   const samples = profile.samples || [];
   const timeDeltas = profile.timeDeltas || [];
 
-  // Build node map: id → node
   const nodeMap = {};
-  for (const node of nodes) {
-    nodeMap[node.id] = node;
-  }
+  for (const node of nodes) nodeMap[node.id] = node;
 
-  // Compute hit counts per node from samples
   const hitCounts = {};
-  for (const sample of samples) {
-    hitCounts[sample] = (hitCounts[sample] || 0) + 1;
-  }
+  for (const sample of samples) hitCounts[sample] = (hitCounts[sample] || 0) + 1;
 
-  // Compute self time per node (sum of timeDeltas for samples in that node)
+  // Self time per node in microseconds (one delta per sample)
   const selfTimes = {};
   for (let i = 0; i < samples.length; i++) {
-    const nodeId = samples[i];
-    const delta = timeDeltas[i] || 0;
-    selfTimes[nodeId] = (selfTimes[nodeId] || 0) + delta;
+    selfTimes[samples[i]] = (selfTimes[samples[i]] || 0) + (timeDeltas[i] || 0);
   }
 
-  // Build children map for total time computation
-  const childrenMap = {};
-  for (const node of nodes) {
-    if (node.children) {
-      for (const childId of node.children) {
-        if (!childrenMap[node.id]) childrenMap[node.id] = [];
-        childrenMap[node.id].push(childId);
-      }
-    }
-  }
-
-  // Compute total time per node (self time + time in all descendants within the profile)
-  // Use the samples approach: total time = sum of all samples in subtree
-  // For efficiency, use the hit count approach as approximation
-  const totalTimes = {};
-
-  // Walk from root to compute subtree hit counts
-  // Build parent map
   const parentMap = {};
   for (const node of nodes) {
-    if (node.children) {
-      for (const childId of node.children) {
-        parentMap[childId] = node.id;
-      }
-    }
+    if (node.children) for (const childId of node.children) parentMap[childId] = node.id;
   }
 
-  // Find root node (no parent)
-  const rootNodes = nodes.filter(n => parentMap[n.id] === undefined);
-
-  // Compute subtree times using post-order traversal
+  // Total time per node: self plus every descendant (post-order)
+  const totalTimes = {};
   const computed = {};
   function computeTotal(nodeId) {
     if (computed[nodeId]) return totalTimes[nodeId] || 0;
     computed[nodeId] = true;
     let total = selfTimes[nodeId] || 0;
     const node = nodeMap[nodeId];
-    if (node && node.children) {
-      for (const childId of node.children) {
-        total += computeTotal(childId);
-      }
-    }
+    if (node && node.children) for (const childId of node.children) total += computeTotal(childId);
     totalTimes[nodeId] = total;
     return total;
   }
+  for (const node of nodes) if (parentMap[node.id] === undefined) computeTotal(node.id);
+  for (const node of nodes) if (!computed[node.id]) computeTotal(node.id);
 
-  for (const root of rootNodes) {
-    computeTotal(root.id);
-  }
-  // Also compute for any unconnected nodes
-  for (const node of nodes) {
-    if (!computed[node.id]) computeTotal(node.id);
-  }
-
-  // Build function list
   const functions = [];
   for (const node of nodes) {
     const cf = node.callFrame || {};
     const fnName = cf.functionName || '(anonymous)';
-    // Skip (root) and (idle) / (program) entries
     if (fnName === '(root)' || fnName === '(idle)' || fnName === '(program)') continue;
-
+    const selfUs = selfTimes[node.id] || 0;
+    const totalUs = totalTimes[node.id] || 0;
     functions.push({
+      function: fnName,
+      file: cf.url || null,
+      line: cf.lineNumber !== undefined && cf.lineNumber >= 0 ? cf.lineNumber + 1 : null,
+      self_ms: round3(selfUs / 1000),
+      total_ms: round3(totalUs / 1000),
+      samples: hitCounts[node.id] || 0,
+      calls: null, // a V8 CPU profile counts samples, not calls
+      // V8's own fields, as before
       functionName: fnName,
       scriptId: cf.scriptId || '',
       url: cf.url || '',
       lineNumber: cf.lineNumber !== undefined ? cf.lineNumber : -1,
-      selfTime: selfTimes[node.id] || 0,
-      totalTime: totalTimes[node.id] || 0,
+      selfTime: selfUs,
+      totalTime: totalUs,
       hitCount: hitCounts[node.id] || 0,
     });
   }
-
   return functions;
 }
 
+function stopAnswer(status, stored, message, error) {
+  return {
+    status,
+    elapsed_seconds: stored ? stored.elapsedSeconds : null,
+    total_samples: stored ? stored.totalSamples : null,
+    top_functions: stored ? [...stored.functions].sort((a, b) => b.self_ms - a.self_ms).slice(0, 20) : null,
+    total_nodes: stored ? stored.totalNodes : 0,
+    profiled_functions: stored ? stored.functions.length : 0,
+    sampling_interval_us: stored ? stored.samplingIntervalUs : DEFAULT_SAMPLING_INTERVAL_US,
+    message,
+    error,
+    node: {
+      total_nodes: stored ? stored.totalNodes : 0,
+      profiled_functions: stored ? stored.functions.length : 0,
+      sampling_interval_us: stored ? stored.samplingIntervalUs : DEFAULT_SAMPLING_INTERVAL_US,
+      coverage: coverage(),
+    },
+  };
+}
+
 /**
- * stop_cpu_profile — Stop active profiling, return top 20 functions.
+ * stop_cpu_profile — stop the running profile, or read the last finished one (M8 contract).
  */
-debugTool('stop_cpu_profile', 'Stop active V8 CPU profiling and return top 20 functions by self time. Each function includes: functionName, scriptId, url, lineNumber, selfTime, totalTime, hitCount.', {})(
+debugTool('stop_cpu_profile', 'Stop the background CPU profile (or read the one that finished by itself) and return the top 20 functions by self time', {})(
   async function stopCpuProfile() {
-    if (!profilingSession) {
-      if (lastProfile) {
-        return {
-          status: 'already_stopped',
-          message: 'Profiling has already been stopped. Use get_top_functions to retrieve results.',
-          top_functions: lastProfile.functions
-            .sort((a, b) => b.selfTime - a.selfTime)
-            .slice(0, 20),
-        };
+    if (profiling) {
+      try {
+        const stored = await finishProfile(false);
+        return stopAnswer('stopped', stored, null, null);
+      } catch (e) {
+        return { ...stopAnswer('error', null, null, `Failed to stop profiling: ${e.message}`), status: 'error' };
       }
-      return { error: 'No active CPU profiling session. Call start_cpu_profile first.' };
     }
-
-    try {
-      const result = await stopProfiling();
-      lastProfile = result;
-
-      const top = result.functions
-        .sort((a, b) => b.selfTime - a.selfTime)
-        .slice(0, 20);
-
-      const totalSamples = (result.profile.samples || []).length;
-
-      return {
-        status: 'stopped',
-        total_nodes: result.profile.nodes ? result.profile.nodes.length : 0,
-        total_samples: totalSamples,
-        profiled_functions: result.functions.length,
-        top_functions: top,
-      };
-    } catch (e) {
-      return { error: `Failed to stop profiling: ${e.message}` };
+    if (lastProfile) {
+      return stopAnswer('completed', lastProfile, `The profile ${lastProfile.profileId} finished ${lastProfile.autoStopped ? 'by itself' : 'by stop_cpu_profile'} at ${lastProfile.finishedAt}; its top functions are here and in get_top_functions.`, null);
     }
+    return stopAnswer('not_running', null, 'No CPU profile is running and none has finished. Call start_cpu_profile first.', 'No active CPU profiling session. Call start_cpu_profile first.');
   }
 );
 
+const SORT_FIELDS = {
+  self: 'self_ms', total: 'total_ms', samples: 'samples', calls: 'calls',
+  // the camelCase names the tool accepted before the contract
+  selfTime: 'self_ms', totalTime: 'total_ms', hitCount: 'samples',
+};
+const DEFAULT_SORT = 'total';
+
 /**
- * get_top_functions — Return top functions from the last CPU profile.
+ * get_top_functions — the top functions of the last CPU profile, sorted as asked (M8 contract).
  */
-debugTool('get_top_functions', 'Return top functions from the last CPU profile. Sort by selfTime, totalTime, or hitCount.', {
-  limit: { type: 'integer', description: 'Max number of functions to return (default 20)', required: false },
-  sort_by: { type: 'string', description: 'Sort field: selfTime, totalTime, or hitCount (default selfTime)', required: false },
+debugTool('get_top_functions', 'Top functions of the last CPU profile sorted by self, total, samples or calls (default total), at most limit (1-200, default 20)', {
+  limit: { type: 'integer', description: 'Functions to return (1 to 200, default 20).', required: false },
+  sort_by: { type: 'string', description: 'Sort: self, total, samples or calls (default total).', required: false },
 })(
   async function getTopFunctions({ limit, sort_by }) {
+    const asked = Number(limit);
+    const cap = Number.isFinite(asked) && asked > 0 ? Math.min(Math.floor(asked), 200) : 20;
+    const canonical = sort_by === undefined || sort_by === null || sort_by === '' ? DEFAULT_SORT : String(sort_by);
+    const field = SORT_FIELDS[canonical];
+    const echo = Object.keys(SORT_FIELDS).find((k) => SORT_FIELDS[k] === field && ['self', 'total', 'samples', 'calls'].includes(k));
+
     if (!lastProfile) {
-      return { error: 'No CPU profile available. Run start_cpu_profile then stop_cpu_profile first.' };
+      return {
+        error: 'No CPU profile available. Run start_cpu_profile then stop_cpu_profile first.',
+        count: 0,
+        sort_by: null,
+        functions: null,
+        total_functions: 0,
+        returned: 0,
+        message: 'No CPU profile has been taken in this process. Call start_cpu_profile, then stop_cpu_profile (or wait for duration_seconds).',
+      };
+    }
+    if (!field) {
+      const valid = 'self, total, samples, calls';
+      return {
+        error: `Invalid sort_by '${canonical}'. Use: ${valid}`,
+        count: 0,
+        sort_by: null,
+        functions: null,
+        total_functions: lastProfile.functions.length,
+        returned: 0,
+        message: `sort_by must be one of ${valid}.`,
+      };
     }
 
-    const sortBy = sort_by || 'selfTime';
-    const max = limit || 20;
-
-    const validSortFields = ['selfTime', 'totalTime', 'hitCount'];
-    if (!validSortFields.includes(sortBy)) {
-      return { error: `Invalid sort_by '${sortBy}'. Use: ${validSortFields.join(', ')}` };
-    }
-
+    // calls is null in a V8 CPU profile: such a sort falls back to samples
+    const sortField = field === 'calls' ? 'samples' : field;
     const sorted = [...lastProfile.functions]
-      .sort((a, b) => b[sortBy] - a[sortBy])
-      .slice(0, max);
+      .sort((a, b) => (b[sortField] || 0) - (a[sortField] || 0))
+      .slice(0, cap);
 
     return {
-      sort_by: sortBy,
+      count: sorted.length,
+      sort_by: echo,
+      functions: sorted,
       total_functions: lastProfile.functions.length,
       returned: sorted.length,
-      functions: sorted,
+      message: null,
     };
   }
 );
+
+module.exports = { _sources: {}, isProfiling: () => !!profiling };

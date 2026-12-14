@@ -418,9 +418,9 @@ connections".
 ### CPU Profiler Inspector
 | Tool | Description |
 |------|-------------|
-| `start_cpu_profile` | Start a CPU profiling session |
-| `stop_cpu_profile` | Stop CPU profiling and return collected profile data |
-| `get_top_functions` | Get top CPU-consuming functions from the current profile |
+| `start_cpu_profile` | Start CPU sampling of the main thread in the background and return at once (`duration_seconds` 1-120, default 10): `status` `started` / `already_running` / `error`, `active`, `started_at`; the profile stops by itself or with `stop_cpu_profile`; `node.coverage` says that worker_threads Workers are not sampled (own isolate, no inspector Target domain) |
+| `stop_cpu_profile` | Stop the background profile, or read the one that finished by itself: `status` `stopped` / `completed` / `not_running`, `elapsed_seconds`, `total_samples`, `top_functions` (20 entries: `function`, `file`, `line`, `self_ms`, `total_ms`, `samples`, `calls`) plus `total_nodes` and `profiled_functions` |
+| `get_top_functions` | Top functions of the last CPU profile (`limit` 1-200 default 20; `sort_by` `self`, `total`, `samples` or `calls`, default `total`): `count`, `sort_by`, `functions` |
 
 ### Memory Leak Detector Inspector
 | Tool | Description |

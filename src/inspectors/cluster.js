@@ -236,4 +236,4 @@ debugTool('get_thread_summary', 'Threads of the process: OS thread count (Linux)
   }
 );
 
-module.exports = {};
+module.exports = { liveWorkers };
