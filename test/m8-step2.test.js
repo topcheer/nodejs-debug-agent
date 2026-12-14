@@ -212,6 +212,91 @@ async function main() {
     }
   });
 
+  // ==================== get_cors_config (new) ====================
+
+  const security = require('../src/inspectors/security');
+  const { expressApps } = require('../src/inspectors/express');
+  const { AgentConfig } = require('../src');
+
+  const CORS_KEYS = ['detected', 'source', 'origins', 'allow_all_origins', 'methods', 'headers', 'expose_headers', 'allow_credentials', 'max_age', 'message'];
+
+  await test('M8 step 2 get_cors_config: default arguments return every common key; with nothing from the host the keys describe the agent\'s own policy and the message says how to register', async () => {
+    const res = await through('get_cors_config');
+    assertKeys(res, commonKeys('get_cors_config', CORS_KEYS), 'get_cors_config');
+    const cfg = new AgentConfig();
+    assert.strictEqual(res.detected, true, 'the agent\'s own policy is always in effect');
+    assert.strictEqual(res.source, 'debug-agent');
+    assert.deepStrictEqual(res.origins, [cfg.corsOrigin]);
+    assert.strictEqual(res.allow_all_origins, cfg.corsOrigin === '*' && !cfg.apiKey);
+    assert.deepStrictEqual(res.methods, ['GET', 'POST', 'OPTIONS']);
+    assert.deepStrictEqual(res.headers, ['Content-Type', 'Authorization', 'X-API-Key']);
+    assert.strictEqual(res.expose_headers, null);
+    assert.strictEqual(res.allow_credentials, false);
+    assert.strictEqual(res.max_age, null);
+    assert.ok(typeof res.message === 'string' && /registerExpressApp/.test(res.message) && /registerCorsConfig/.test(res.message), res.message);
+    assert.ok(res.node && res.node.agent_cors && typeof res.node.agent_cors === 'object');
+    assert.deepStrictEqual(res.node.agent_cors.headers_emitted, res.allow_all_origins ? ['Access-Control-Allow-Origin', 'Access-Control-Allow-Methods', 'Access-Control-Allow-Headers'] : []);
+    assert.ok(Array.isArray(res.node.host_policies));
+  });
+
+  await test('M8 step 2 get_cors_config: a policy registered with registerCorsConfig becomes the reported policy', async () => {
+    assert.strictEqual(typeof security.registerCorsConfig, 'function', 'registerCorsConfig is exported from the security inspector');
+    security.registerCorsConfig('m8_cors_api', {
+      origins: ['https://app.example', 'https://admin.example'],
+      methods: ['get', 'post'],
+      headers: ['X-Request-Id'],
+      expose_headers: ['X-Total-Count'],
+      allow_credentials: true,
+      max_age: 600,
+    });
+    try {
+      const res = await through('get_cors_config');
+      assertKeys(res, CORS_KEYS, 'get_cors_config');
+      assert.strictEqual(res.detected, true);
+      assert.strictEqual(res.source, 'registered');
+      assert.deepStrictEqual(res.origins, ['https://app.example', 'https://admin.example']);
+      assert.strictEqual(res.allow_all_origins, false);
+      assert.deepStrictEqual(res.methods, ['GET', 'POST']);
+      assert.deepStrictEqual(res.headers, ['X-Request-Id']);
+      assert.deepStrictEqual(res.expose_headers, ['X-Total-Count']);
+      assert.strictEqual(res.allow_credentials, true);
+      assert.strictEqual(res.max_age, 600);
+      assert.strictEqual(res.message, null);
+      assert.deepStrictEqual(res.node.host_policies.map((p) => p.name), ['m8_cors_api']);
+      // Exported next to registerAuthConfig / registerSessionStore / registerApiKey
+      // (the security inspector module), like its siblings; the package root is unchanged.
+      assert.strictEqual(security.registerCorsConfig, require('../src/inspectors/security').registerCorsConfig);
+    } finally {
+      security.corsConfigs.delete('m8_cors_api');
+    }
+  });
+
+  await test('M8 step 2 get_cors_config: a cors middleware in a registered Express app is recognised by name; its options are not exposed', async () => {
+    const corsHandler = function () {};
+    Object.defineProperty(corsHandler, 'name', { value: 'cors' });
+    const fakeApp = { _router: { stack: [{ handle: corsHandler }] } };
+    expressApps.set('m8_cors_app', fakeApp);
+    try {
+      const res = await through('get_cors_config');
+      assert.strictEqual(res.detected, true);
+      assert.strictEqual(res.source, 'cors');
+      assert.strictEqual(res.origins, null);
+      assert.ok(/cors middleware/.test(res.message) && /does not expose/.test(res.message), res.message);
+      assert.deepStrictEqual(res.node.cors_middleware_in_apps, ['m8_cors_app']);
+    } finally {
+      expressApps.delete('m8_cors_app');
+    }
+  });
+
+  await test('M8 step 2 get_cors_config: get_auth_config no longer reports x-powered-by as a CORS configuration', async () => {
+    const res = await through('get_auth_config');
+    const text = JSON.stringify(res);
+    assert.ok(!text.includes('express-cors'), 'the misleading express-cors entry is gone');
+    assert.ok(!text.includes('powered_by'), 'x-powered-by is not CORS');
+    const tool = registry.get('get_auth_config');
+    assert.ok(!/CORS/i.test(tool.description), 'the description no longer promises CORS config');
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

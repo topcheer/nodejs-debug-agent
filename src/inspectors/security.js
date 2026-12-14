@@ -13,6 +13,18 @@ const {
 const authConfigs = new Map();
 const sessionStores = new Map();
 const apiKeys = new Map();
+// CORS policies the host registered for get_cors_config (M8 contract)
+const corsConfigs = new Map();
+
+/**
+ * Register a CORS policy for get_cors_config.
+ * @param {string} name - Identifier for this policy (e.g. 'api', 'admin')
+ * @param {object} cfg - { origins, methods, headers, expose_headers, allow_credentials, max_age }
+ *   (arrays or comma-separated strings; camelCase spellings are accepted too)
+ */
+function registerCorsConfig(name, cfg) {
+  corsConfigs.set(name, cfg || {});
+}
 
 /**
  * Register an auth configuration for inspection.
@@ -42,7 +54,7 @@ function registerApiKey(name, keyInfo) {
 }
 
 // ── get_auth_config ───────────────────────────────────────────────
-debugTool('get_auth_config', 'List registered authentication configurations (passport strategies, JWT config, session settings, CORS config). Also auto-discovers passport strategies from require.cache.', {})(
+debugTool('get_auth_config', 'List registered authentication configurations (passport strategies, JWT config, session settings). Also auto-discovers passport strategies from require.cache.', {})(
   async function getAuthConfig() {
     const configs = [];
 
@@ -66,21 +78,8 @@ debugTool('get_auth_config', 'List registered authentication configurations (pas
       }
     }
 
-    // Auto-discover CORS config from express app
-    try {
-      const expressMod = findInCache('express');
-      if (expressMod) {
-        for (const [id, mod] of Object.entries(require.cache)) {
-          const exp = mod.exports;
-          if (exp && typeof exp === 'function' && exp._router) {
-            // Heuristic: check for CORS headers in settings
-            if (exp.settings && exp.settings['x-powered-by'] !== undefined) {
-              configs.push({ name: 'express-cors (auto)', config: { powered_by: exp.settings['x-powered-by'] ? 'enabled' : 'disabled' } });
-            }
-          }
-        }
-      }
-    } catch {}
+    // CORS configuration is reported by get_cors_config (M8); the entry that
+    // used to be added here reported Express's x-powered-by setting as CORS.
 
     if (configs.length === 0) {
       return { status: 'No auth configurations registered. Call registerAuthConfig(name, config) first.' };
@@ -213,17 +212,121 @@ debugTool('get_api_keys', 'List registered API keys (masked as "[REDACTED]") for
   }
 );
 
+// ── get_cors_config (M8 contract) ─────────────────────────────────
+// The policy in effect, in this order: a policy the host registered
+// (registerCorsConfig), a `cors` middleware recognised by its name in a registered
+// Express app (registerExpressApp; the middleware does not expose its options), then
+// the agent's own policy (source debug-agent). The agent's own policy is always
+// reported under node.agent_cors.
+function corsList(value) {
+  if (value === undefined || value === null) return null;
+  const items = Array.isArray(value) ? value : String(value).split(',');
+  const out = items.map((v) => String(v).trim()).filter(Boolean);
+  return out.length ? out : null;
+}
+
+/** A registered policy in the contract's keys (snake_case or camelCase input). */
+function normalizeCorsConfig(cfg) {
+  const origins = corsList(cfg.origins !== undefined ? cfg.origins : cfg.origin);
+  const methods = corsList(cfg.methods !== undefined ? cfg.methods : cfg.allowedMethods);
+  const headers = corsList(cfg.headers !== undefined ? cfg.headers : cfg.allowedHeaders);
+  const expose = corsList(cfg.expose_headers !== undefined ? cfg.expose_headers : cfg.exposedHeaders);
+  const credentials = cfg.allow_credentials !== undefined ? cfg.allow_credentials : cfg.credentials !== undefined ? cfg.credentials : cfg.allowCredentials;
+  const maxAge = cfg.max_age !== undefined ? cfg.max_age : cfg.maxAge;
+  return {
+    origins,
+    allow_all_origins: origins ? origins.includes('*') : null,
+    methods: methods ? methods.map((m) => m.toUpperCase()) : null,
+    headers,
+    expose_headers: expose,
+    allow_credentials: credentials === undefined || credentials === null ? null : !!credentials,
+    max_age: maxAge === undefined || maxAge === null ? null : Number(maxAge),
+  };
+}
+
+/** Registered Express apps whose router stack holds a layer named `cors`. */
+function appsWithCorsMiddleware() {
+  const { expressApps } = require('./express');
+  const names = [];
+  for (const [name, app] of expressApps) {
+    const stack = (app && app._router && app._router.stack) || (app && app.router && app.router.stack) || [];
+    if (stack.some((layer) => layer && layer.handle && layer.handle.name === 'cors')) names.push(name);
+  }
+  return names;
+}
+
+/** The agent's own policy: the configured origin, the same-origin rule and the headers the guard emits. */
+function agentCorsPolicy() {
+  const { AgentConfig } = require('../config');
+  const { RequestGuard } = require('../middleware');
+  const cfg = new AgentConfig();
+  const emitted = Object.keys(new RequestGuard(cfg).corsHeaders());
+  return {
+    cors_origin: cfg.corsOrigin,
+    same_origin_only_when_api_key: !!cfg.apiKey && cfg.corsOrigin === '*',
+    allow_methods: ['GET', 'POST', 'OPTIONS'],
+    allow_headers: ['Content-Type', 'Authorization', 'X-API-Key'],
+    headers_emitted: emitted,
+  };
+}
+
+debugTool('get_cors_config', 'CORS policy in effect: a policy registered with registerCorsConfig, a cors middleware in a registered Express app, else the agent\'s own policy', {})(
+  async function getCorsConfig() {
+    const hostPolicies = [];
+    for (const [name, cfg] of corsConfigs) {
+      hostPolicies.push({ name, ...normalizeCorsConfig(cfg || {}) });
+    }
+    const corsApps = appsWithCorsMiddleware();
+    const agent = agentCorsPolicy();
+
+    let result;
+    if (hostPolicies.length > 0) {
+      const first = hostPolicies[0];
+      result = { detected: true, source: 'registered', ...normalizeCorsConfig(corsConfigs.get(first.name) || {}), message: null };
+    } else if (corsApps.length > 0) {
+      result = {
+        detected: true,
+        source: 'cors',
+        origins: null,
+        allow_all_origins: null,
+        methods: null,
+        headers: null,
+        expose_headers: null,
+        allow_credentials: null,
+        max_age: null,
+        message: `A cors middleware is mounted in the registered Express app(s) ${corsApps.join(', ')}; the middleware does not expose its options, so they are null. Register the policy with registerCorsConfig(name, { origins, methods, headers, expose_headers, allow_credentials, max_age }) to have it reported.`,
+      };
+    } else {
+      const allowAll = agent.cors_origin === '*' && !agent.same_origin_only_when_api_key;
+      result = {
+        detected: true,
+        source: 'debug-agent',
+        origins: [agent.cors_origin],
+        allow_all_origins: allowAll,
+        methods: agent.allow_methods.slice(),
+        headers: agent.allow_headers.slice(),
+        expose_headers: null,
+        allow_credentials: false,
+        max_age: null,
+        message: 'Only the agent\'s own CORS policy is known. Register the Express app with registerExpressApp(name, app) so a cors middleware is recognised, or the policy itself with registerCorsConfig(name, { origins, methods, headers, expose_headers, allow_credentials, max_age }).',
+      };
+    }
+
+    return {
+      ...result,
+      node: {
+        agent_cors: agent,
+        host_policies: hostPolicies,
+        cors_middleware_in_apps: corsApps,
+      },
+    };
+  }
+);
+
 // ── Helpers ───────────────────────────────────────────────────────
 
 function safeRequire(name) {
   try { return require(name); } catch { return null; }
 }
 
-function findInCache(name) {
-  for (const [id, mod] of Object.entries(require.cache)) {
-    if (id.includes(name)) return mod;
-  }
-  return null;
-}
-
-module.exports = { registerAuthConfig, registerSessionStore, registerApiKey, authConfigs, sessionStores };
+module.exports = { registerAuthConfig, registerSessionStore, registerApiKey, registerCorsConfig, authConfigs, sessionStores, corsConfigs };
