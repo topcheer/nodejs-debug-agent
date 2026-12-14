@@ -1,6 +1,6 @@
 'use strict';
 
-const { monitorEventLoopDelay } = require('perf_hooks');
+const { monitorEventLoopDelay, performance } = require('perf_hooks');
 const { debugTool } = require('../tool-registry');
 
 // --- Registry of locks / mutexes ---
@@ -348,6 +348,61 @@ debugTool('detect_deadlock', 'Circular-wait check over the locks the host regist
         event_loop: eventLoop,
         registered_locks: registeredLocks,
       },
+    };
+  }
+);
+
+// ── get_event_loop_utilization (M8 step 3, platform-specific) ─────
+// perf_hooks.performance.eventLoopUtilization(): the share of event loop time that
+// was active. A baseline reading is taken when the agent loads, so the first call can
+// report since the agent loaded; every call also reports the window since the previous
+// call and states how long that window was.
+const ELU_BASE = typeof performance.eventLoopUtilization === 'function' ? performance.eventLoopUtilization() : null;
+let eluLast = null;
+
+function roundElu(n) {
+  return Math.round(n * 1000) / 1000;
+}
+
+debugTool('get_event_loop_utilization', 'Event loop utilization since the previous call and since the agent loaded: utilization, active and idle ms, window length', {})(
+  async function getEventLoopUtilization() {
+    if (!ELU_BASE || typeof performance.eventLoopUtilization !== 'function') {
+      return {
+        utilization: null,
+        active_ms: null,
+        idle_ms: null,
+        window_seconds: null,
+        since_load: null,
+        message: 'perf_hooks.performance.eventLoopUtilization is not available in this runtime.',
+        error: null,
+      };
+    }
+    const sinceLoad = performance.eventLoopUtilization(ELU_BASE);
+    const now = performance.eventLoopUtilization();
+    let window;
+    let message = null;
+    if (eluLast) {
+      window = performance.eventLoopUtilization(now, eluLast);
+    } else {
+      // No previous call in this process: the window is the time since the agent loaded.
+      window = sinceLoad;
+      message = 'No previous call in this process: the window is the time since the agent loaded.';
+    }
+    eluLast = now;
+
+    return {
+      utilization: roundElu(window.utilization),
+      active_ms: roundElu(window.active),
+      idle_ms: roundElu(window.idle),
+      window_seconds: roundElu((window.active + window.idle) / 1000),
+      since_load: {
+        utilization: roundElu(sinceLoad.utilization),
+        active_ms: roundElu(sinceLoad.active),
+        idle_ms: roundElu(sinceLoad.idle),
+        seconds: roundElu((sinceLoad.active + sinceLoad.idle) / 1000),
+      },
+      message,
+      error: null,
     };
   }
 );

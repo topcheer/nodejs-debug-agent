@@ -250,6 +250,49 @@ async function main() {
     assert.ok(bad.warnings.length <= 1, 'the malformed warning did not break the listener');
   });
 
+  // ==================== get_event_loop_utilization (new, platform-specific) ====================
+
+  const ELU_KEYS = ['utilization', 'active_ms', 'idle_ms', 'window_seconds', 'since_load', 'message', 'error'];
+
+  await test('M8 step 3 get_event_loop_utilization: the first call reports since the agent loaded and says so; the sums add up to the window', async () => {
+    const res = await through('get_event_loop_utilization');
+    assertKeys(res, ELU_KEYS, 'get_event_loop_utilization');
+    for (const v of [res.utilization, res.active_ms, res.idle_ms, res.window_seconds]) assert.strictEqual(typeof v, 'number', `not a number: ${v}`);
+    assert.ok(res.utilization >= 0 && res.utilization <= 1);
+    assert.ok(Math.abs(res.active_ms + res.idle_ms - res.window_seconds * 1000) < 50, 'active + idle is the window');
+    const sl = res.since_load;
+    for (const k of ['utilization', 'active_ms', 'idle_ms', 'seconds']) assert.ok(k in sl, `since_load misses ${k}`);
+    assert.ok(sl.utilization >= 0 && sl.utilization <= 1);
+    assert.ok(sl.seconds > 0 && sl.seconds < 3600, `since_load.seconds=${sl.seconds}`);
+    assert.ok(Math.abs(sl.active_ms + sl.idle_ms - sl.seconds * 1000) < 50, 'since_load sums add up');
+    assert.strictEqual(res.error, null);
+    // The first call in this process has no previous call: the window is since the agent loaded, and the message says so.
+    assert.ok(typeof res.message === 'string' && /since the agent loaded/i.test(res.message), `first call message: ${res.message}`);
+    assert.ok(Math.abs(res.window_seconds - res.since_load.seconds) < 0.05, 'the first window is the time since the agent loaded');
+    const schema = registry.allSchemas().find((s) => s.function.name === 'get_event_loop_utilization');
+    assert.deepStrictEqual(schema.function.parameters.properties, {});
+    assert.deepStrictEqual(schema.function.parameters.required, []);
+    assert.strictEqual(registry.get('get_event_loop_utilization').mutating, false);
+  });
+
+  await test('M8 step 3 get_event_loop_utilization: a window with a busy loop is reported as busy, an idle window as idle', async () => {
+    await through('get_event_loop_utilization');
+    const burn = 250;
+    const end = Date.now() + burn;
+    while (Date.now() < end) { /* busy: the loop is active */ }
+    const busy = await through('get_event_loop_utilization');
+    assert.ok(busy.utilization > 0.8, `a busy window reported utilization ${busy.utilization}`);
+    assert.ok(busy.window_seconds >= burn / 1000 - 0.05 && busy.window_seconds < 5, `window ${busy.window_seconds} s`);
+    assert.ok(busy.active_ms >= burn - 50, `active ${busy.active_ms} ms`);
+    assert.strictEqual(busy.message, null);
+
+    await new Promise((r) => setTimeout(r, 300));
+    const idle = await through('get_event_loop_utilization');
+    assert.ok(idle.utilization < 0.5, `an idle window reported utilization ${idle.utilization}`);
+    assert.ok(idle.idle_ms >= 200, `idle ${idle.idle_ms} ms`);
+    assert.ok(idle.since_load.seconds >= busy.since_load.seconds, 'since the agent loaded keeps growing');
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
