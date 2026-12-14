@@ -230,6 +230,83 @@ async function main() {
     assert.strictEqual(redactValue(plain), plain);
   });
 
+  // ==================== Item 4 (leader's addition): injected signal parameters in tool schemas ====================
+
+  await test('M8 item 4: the 13 affected tools carry neither signal, parentSignal nor _args, and keep every real parameter', async () => {
+    // Real parameter tables as shipped minus the injected names (pinned from v0.15.0's schemas).
+    const expected = {
+      get_bull_queue_stats: [['queue_name'], []],
+      get_bull_queues: [[], []],
+      get_event_loop_blocked: [['duration'], []],
+      get_health_detail: [['component_name'], ['component_name']],
+      get_health_status: [[], []],
+      get_migration_history: [[], []],
+      get_migration_status: [[], []],
+      get_pending_migrations: [[], []],
+      get_redis_db_size: [['client_name'], []],
+      get_redis_info: [['client_name', 'section'], []],
+      get_redis_latency: [['client_name', 'samples'], []],
+      test_endpoint: [['method', 'path', 'headers', 'body'], ['path']],
+      batch_test_endpoints: [['tests'], ['tests']],
+    };
+    const injected = ['signal', 'parentSignal', '_args'];
+    const schemas = registry.allSchemas();
+    for (const [name, [props, required]] of Object.entries(expected)) {
+      const schema = schemas.find((s) => s.function.name === name);
+      assert.ok(schema, `${name} is not offered`);
+      const { properties, required: req } = schema.function.parameters;
+      for (const bad of injected) {
+        assert.ok(!(bad in properties), `${name}: "${bad}" is exposed as a model parameter`);
+        assert.ok(!req.includes(bad), `${name}: "${bad}" is required from the model`);
+      }
+      assert.deepStrictEqual(Object.keys(properties).sort(), [...props].sort(), `${name}: property set changed`);
+      assert.deepStrictEqual([...req].sort(), [...required].sort(), `${name}: required set changed`);
+    }
+  });
+
+  await test('M8 item 4: no offered tool exposes an injected handler parameter (signal, parentSignal, _args)', () => {
+    const offenders = [];
+    for (const schema of registry.allSchemas()) {
+      const { properties, required } = schema.function.parameters;
+      for (const bad of ['signal', 'parentSignal', '_args']) {
+        if (bad in properties || required.includes(bad)) offenders.push(`${schema.function.name}:${bad}`);
+      }
+    }
+    assert.deepStrictEqual(offenders, [], `injected parameters offered to the model: ${offenders.join(', ')}`);
+  });
+
+  await test('M8 item 4 (rule): only the first handler parameter\'s destructuring becomes model parameters', () => {
+    const { ToolDefinition } = require('../src/tool-registry');
+    const cases = [
+      // [handler, declared params, expected properties, expected required]
+      [({ a, b = 1 }, injected, extra) => {}, {}, ['a', 'b'], ['a']],
+      [(args, injected) => {}, {}, [], []],
+      [(_args, signal) => {}, {}, [], []],
+      [(ctx) => {}, {}, [], []],
+      [({ 'x-y': z, ...rest }, s) => {}, {}, ['x-y'], ['x-y']],
+      [({ a = { b: 1, c: 2 } }, s) => {}, {}, ['a'], []],
+      [({ limit = 10, min_duration_ms } = {}, s) => {}, {}, ['limit', 'min_duration_ms'], ['min_duration_ms']],
+      [(x = foo(1, 2), s) => {}, {}, [], []],
+      [function named({ q }, signal) {}, { q: { type: 'string', required: false } }, ['q'], []],
+      [({ q }, signal) => {}, { q: { type: 'integer', description: 'declared' } }, ['q'], ['q']],
+    ];
+    const registered = [];
+    try {
+      cases.forEach(([func, params], i) => {
+        const name = `m8_item4_probe_${i}`;
+        registry.register(new ToolDefinition(name, 'probe', func, params));
+        registered.push(name);
+      });
+      cases.forEach(([func, params, wantProps, wantRequired], i) => {
+        const schema = registry.get(`m8_item4_probe_${i}`).schema();
+        assert.deepStrictEqual(Object.keys(schema.function.parameters.properties).sort(), [...wantProps].sort(), `case ${i}: properties`);
+        assert.deepStrictEqual([...schema.function.parameters.required].sort(), [...wantRequired].sort(), `case ${i}: required`);
+      });
+    } finally {
+      for (const name of registered) registry.tools.delete(name);
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

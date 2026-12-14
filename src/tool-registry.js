@@ -104,21 +104,20 @@ class ToolDefinition {
       }
     }
 
-    // Also check function signature for unlisted params
-    const fnStr = this.func.toString();
-    const match = fnStr.match(/\(([^)]*)\)/);
-    if (match) {
-      const fnParams = match[1].split(',').map(s => s.trim()).filter(Boolean);
-      for (const fp of fnParams) {
-        const cleanName = fp.split('=')[0].trim().replace(/[{}]/g, '').trim();
-        if (cleanName && !properties[cleanName] && cleanName !== 'ctx') {
-          // Extract from destructuring
-          if (cleanName.includes('...')) continue;
-          properties[cleanName] = { type: 'string', description: '' };
-          // Check if it has a default value
-          if (!fp.includes('=')) {
-            required.push(cleanName);
-          }
+    // Parameters the handler destructures but the registration did not declare.
+    // Rule: a tool handler is `func(args, signal)` - its FIRST parameter is the
+    // model's arguments object, every later parameter is injected by the
+    // registry at call time (the AbortSignal, see execute()). So only the
+    // destructuring of the first parameter describes model parameters; a bare
+    // identifier there (args, _args, ctx) is the container itself and yields
+    // nothing, and later parameters are never offered whatever they are named.
+    const list = paramListOf(this.func.toString());
+    const first = list === null ? '' : (splitTopLevel(list)[0] || '').trim();
+    if (first.startsWith('{')) {
+      for (const { name, required: isRequired } of destructuredParams(bracePatternOf(first))) {
+        if (!properties[name]) {
+          properties[name] = { type: 'string', description: '' };
+          if (isRequired) required.push(name);
         }
       }
     }
@@ -140,6 +139,138 @@ class ToolDefinition {
   async execute(args = {}, signal) {
     return await this.func(args, signal);
   }
+}
+
+// ---- Handler signature parsing for ToolDefinition.schema() ----
+// Hand-written because Function.prototype.toString is the only description of
+// a tool's parameters when the registration declares none; the parser below
+// respects nesting and quotes so defaults such as `= {}` or `= { a: 1, b: 2 }`
+// are not mistaken for extra parameters.
+
+/** Splits `text` on top-level commas (nesting of {}, [] and (), and quotes, respected). */
+function splitTopLevel(text) {
+  const out = [];
+  let depth = 0;
+  let quote = null;
+  let current = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      current += c;
+      if (c === '\\') current += text[++i] || '';
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      current += c;
+      continue;
+    }
+    if (c === '{' || c === '[' || c === '(') depth++;
+    if (c === '}' || c === ']' || c === ')') depth--;
+    if (c === ',' && depth === 0) {
+      out.push(current);
+      current = '';
+      continue;
+    }
+    current += c;
+  }
+  if (current.trim()) out.push(current);
+  return out.map((part) => part.trim());
+}
+
+/** Index of the first top-level occurrence of `ch` in `text`, or -1. */
+function topLevelIndexOf(text, ch) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (c === '{' || c === '[' || c === '(') depth++;
+    if (c === '}' || c === ']' || c === ')') depth--;
+    if (c === ch && depth === 0) return i;
+  }
+  return -1;
+}
+
+/** The parameter list of a function's source: between its first '(' and the matching ')'. Null when there is none. */
+function paramListOf(fnStr) {
+  const open = fnStr.indexOf('(');
+  if (open < 0) return null;
+  let depth = 0;
+  let quote = null;
+  for (let i = open; i < fnStr.length; i++) {
+    const c = fnStr[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (c === '(') depth++;
+    if (c === ')') {
+      depth--;
+      if (depth === 0) return fnStr.slice(open + 1, i);
+    }
+  }
+  return null;
+}
+
+/** The leading brace-balanced `{...}` of a parameter (a destructuring pattern, which may be followed by `= default`). */
+function bracePatternOf(param) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < param.length; i++) {
+    const c = param[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (c === '{') depth++;
+    if (c === '}') {
+      depth--;
+      if (depth === 0) return param.slice(0, i + 1);
+    }
+  }
+  return param;
+}
+
+/**
+ * Model-facing names a destructuring pattern declares: `{ a, b = 1, 'x-y': z, ...rest }`
+ * -> [{ name: 'a', required: true }, { name: 'b', required: false }, { name: 'x-y', required: true }].
+ * A rest element is never a parameter; `ctx` (a host request context received by
+ * name) is not a model parameter either.
+ */
+function destructuredParams(pattern) {
+  const out = [];
+  for (let entry of splitTopLevel(pattern.slice(1, -1))) {
+    if (entry.startsWith('...')) continue;
+    const defaultAt = topLevelIndexOf(entry, '=');
+    const hasDefault = defaultAt >= 0;
+    if (hasDefault) entry = entry.slice(0, defaultAt).trim();
+    const colonAt = topLevelIndexOf(entry, ':');
+    let name = (colonAt >= 0 ? entry.slice(0, colonAt) : entry).trim();
+    if ((name.startsWith("'") || name.startsWith('"')) && name.length >= 2) name = name.slice(1, -1);
+    if (!name || name === 'ctx') continue;
+    out.push({ name, required: !hasDefault });
+  }
+  return out;
 }
 
 class ToolRegistry {
