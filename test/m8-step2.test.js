@@ -1,0 +1,103 @@
+'use strict';
+
+/**
+ * M8 step 2 tests for nodejs-debug-agent (docs/design/m8-rules.md, K1-K10).
+ *
+ * Every contracted tool, called with its default arguments and nothing registered in the
+ * process, must return every common key of its contract (an empty list, null, and a
+ * message). The tests here pin that for each tool this step adds or reworks, plus the
+ * behaviour the contract describes. Keys per docs/design/probes/m8/contracts.json.
+ *
+ * Run: node test/m8-step2.test.js   (also part of `npm test`)
+ */
+
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { registry } = require('../src');
+const contractsPath = process.env.M8_CONTRACTS
+  || path.resolve(__dirname, '..', '..', 'docs', 'design', 'probes', 'm8', 'contracts.json');
+const contracts = fs.existsSync(contractsPath) ? JSON.parse(fs.readFileSync(contractsPath, 'utf8')) : {};
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  \u2713 ${name}`);
+  } catch (e) {
+    failed++;
+    console.error(`  \u2717 ${name}`);
+    console.error(`    ${e.message}`);
+  }
+}
+
+/** The common keys of a contract (from contracts.json when present, else the pinned list). */
+function commonKeys(tool, pinned) {
+  const c = contracts[tool];
+  if (c && Array.isArray(c.common)) return c.common;
+  return pinned;
+}
+
+/** Asserts every key is present at the top level of a tool result. */
+function assertKeys(result, keys, tool) {
+  assert.ok(result && typeof result === 'object' && !Array.isArray(result), `${tool}: result is not an object`);
+  const absent = keys.filter((k) => !(k in result));
+  assert.deepStrictEqual(absent, [], `${tool}: common keys absent: ${absent.join(', ')}`);
+}
+
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+async function main() {
+  console.log('\n  Running nodejs-debug-agent M8 step 2 tests\n');
+  const through = (name, args) => registry.execute(name, args || {});
+
+  // ==================== get_gc_stats (new) ====================
+
+  await test('M8 step 2 get_gc_stats: default arguments return every common key plus the node key', async () => {
+    const res = await through('get_gc_stats');
+    assertKeys(res, commonKeys('get_gc_stats', ['collection_count', 'generation_counts', 'pause_total_ms', 'heap_size_bytes', 'last_gc', 'error']), 'get_gc_stats');
+    assert.strictEqual(typeof res.collection_count, 'number');
+    assert.ok(res.collection_count >= 0);
+    assert.ok(res.generation_counts && typeof res.generation_counts === 'object', 'generation_counts must be an object');
+    assert.strictEqual(typeof res.pause_total_ms, 'number');
+    assert.ok(res.heap_size_bytes > 0);
+    assert.strictEqual(res.last_gc, null, 'Node has no end time of a collection: null');
+    assert.strictEqual(res.error, null);
+    assert.ok(res.node && typeof res.node === 'object', 'node platform key');
+    assert.ok(RFC3339.test(res.node.observed_since), 'node.observed_since must be RFC 3339');
+    assert.ok(res.node.by_kind && typeof res.node.by_kind === 'object');
+  });
+
+  await test('M8 step 2 get_gc_stats: collections are counted since the agent attached its observer, by GC kind', async () => {
+    const before = await through('get_gc_stats');
+    for (let i = 0; i < 6; i++) {
+      const keep = [];
+      for (let j = 0; j < 150000; j++) keep.push({ j, s: 'x' + j });
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    const after = await through('get_gc_stats');
+    assert.ok(after.collection_count > before.collection_count,
+      `count did not grow: ${before.collection_count} -> ${after.collection_count}`);
+    assert.ok(after.pause_total_ms >= before.pause_total_ms);
+    const kinds = Object.values(after.generation_counts);
+    assert.ok(kinds.reduce((a, b) => a + b, 0) === after.collection_count, 'generation_counts must sum to collection_count');
+    for (const [kind, stat] of Object.entries(after.node.by_kind)) {
+      assert.strictEqual(stat.count, after.generation_counts[kind], `by_kind.${kind}.count`);
+      assert.ok(stat.pause_ms >= 0);
+    }
+  });
+
+  console.log(`\n  ${passed} passed, ${failed} failed\n`);
+  process.exit(failed > 0 ? 1 : 0);
+}
+
+main().catch((e) => {
+  console.error('Test runner error:', e);
+  process.exit(1);
+});

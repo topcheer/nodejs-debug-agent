@@ -24,6 +24,69 @@ const _sources = {
   cooldownUntilMs: 0,
 };
 
+// ── GC statistics (M8 contract get_gc_stats) ─────────────────────
+// The observer is attached when the agent loads, so the counts start there and
+// `node.observed_since` says when. perf_hooks gives one entry per collection with
+// its kind (minor, major, incremental, weakcb) and its duration in milliseconds.
+const GC_KINDS = { 1: 'minor', 4: 'major', 8: 'incremental', 16: 'weakcb' };
+const gcStats = {
+  observedSince: new Date().toISOString(),
+  observerAttached: false,
+  total: 0,
+  pauseMs: 0,
+  byKind: {},
+};
+
+function gcKindOf(entry) {
+  const kind = entry.detail && typeof entry.detail.kind === 'number' ? entry.detail.kind : entry.kind;
+  return GC_KINDS[kind] || 'other';
+}
+
+(function attachGcObserver() {
+  try {
+    const { PerformanceObserver } = require('perf_hooks');
+    const observer = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.entryType !== 'gc') continue;
+        const kind = gcKindOf(entry);
+        gcStats.total++;
+        gcStats.pauseMs += entry.duration;
+        const bucket = gcStats.byKind[kind] || (gcStats.byKind[kind] = { count: 0, pauseMs: 0 });
+        bucket.count++;
+        bucket.pauseMs += entry.duration;
+      }
+    });
+    observer.observe({ entryTypes: ['gc'] });
+    gcStats.observerAttached = true;
+  } catch (e) {
+    // No GC entries in this runtime: the tool says so and reports zeros.
+  }
+})();
+
+const round3 = (n) => Math.round(n * 1000) / 1000;
+
+debugTool('get_gc_stats', 'Garbage collector statistics since the agent loaded: collections and pause time in total and per GC kind, and the live heap size', {})(
+  async function getGcStats() {
+    const byKind = {};
+    for (const kind of Object.keys(gcStats.byKind).sort()) {
+      byKind[kind] = { count: gcStats.byKind[kind].count, pause_ms: round3(gcStats.byKind[kind].pauseMs) };
+    }
+    return {
+      collection_count: gcStats.total,
+      generation_counts: Object.fromEntries(Object.keys(byKind).map((k) => [k, byKind[k].count])),
+      pause_total_ms: round3(gcStats.pauseMs),
+      heap_size_bytes: v8.getHeapStatistics().used_heap_size,
+      last_gc: null,
+      error: null,
+      node: {
+        observed_since: gcStats.observedSince,
+        observer_attached: gcStats.observerAttached,
+        by_kind: byKind,
+      },
+    };
+  }
+);
+
 // trigger_gc (mutating: forces a GC in the host process; 10 s cooldown)
 debugMutatingTool('trigger_gc', 'Trigger garbage collection and show before/after comparison (10 s cooldown between calls)', {})(
   async function triggerGc() {

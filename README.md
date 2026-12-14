@@ -1,12 +1,12 @@
 # Node.js Debug Agent
 
 [![@ggaiteam/node-debug-agent](https://img.shields.io/npm/v/@ggaiteam/node-debug-agent.svg)](https://www.npmjs.com/package/@ggaiteam/node-debug-agent)
-![Tools](https://img.shields.io/badge/tools-108-blue)
+![Tools](https://img.shields.io/badge/tools-109-blue)
 ![Inspectors](https://img.shields.io/badge/inspectors-42-green)
 ![Node](https://img.shields.io/badge/Node.js-18%2B-339933)
 ![npm](https://img.shields.io/badge/npm-latest-CB3837)
 
-An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, metric history and trends, and more — **108 diagnostic tools across 42 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, metric history and trends, and more — **109 diagnostic tools across 42 inspectors**.
 
 ## Version Support
 
@@ -129,16 +129,17 @@ http://localhost:3000/agent
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists), zero-dependency syntax highlighting (JSON, SQL, shell, logs), and mobile layout (safe areas, on-screen keyboard scroll, 44x44 touch targets, sideways-scrolling code blocks)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **108 diagnostic tools** across **42 inspectors** (104 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **109 diagnostic tools** across **42 inspectors** (105 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - **Metric history and trends** — a flight recorder samples the process every 10 s (2 h kept) so the agent can answer "is it growing?"
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (108)
+## Inspectors & Tools (109)
 
 ### Runtime Inspector
 | Tool | Description |
 |------|-------------|
 | `get_heap_stats` | v8.getHeapStatistics() — total/used/available heap |
+| `get_gc_stats` | Garbage collector statistics since the agent loaded: collections and pause time in total and per GC kind, and the live heap size |
 | `trigger_gc` | Trigger garbage collection and show before/after comparison *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 | `get_system_info` | Hostname, load average, CPU cores |
 | `get_v8_flags` | Get V8 engine flags and Harmony features status |
