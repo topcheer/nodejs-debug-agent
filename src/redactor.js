@@ -70,7 +70,11 @@ const CONN_STR_SECRET_RE = /(\b(?:Password|Pwd|AccountKey|SharedAccessKey)\s*=\s
 const QUERY_PARAM_RE = /([?&])([^=&#\s]+)=([^&#\s]*)/g;
 const BEARER_RE = /\b(Bearer)\s+([A-Za-z0-9._~+/=-]{6,})/gi;
 const BASIC_RE = /\b(Basic)\s+([A-Za-z0-9+/=_-]{6,})/gi;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
+// Rule R7 (revised 2026-12-14): eyJ + at least 4 base64url characters, then two or
+// more dot-separated segments, every further segment included; a segment after the
+// first may be empty (an encrypted token whose key is not in it). \b stands in for
+// the no-lookaround rule "not next to a letter, digit or underscore on either side".
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*){2,}\b/g;
 const SECRET_PREFIX_RE = /(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{16,}|xox[a-zA-Z]*-[A-Za-z0-9-]{6,}|glpat-[A-Za-z0-9_-]{8,}|hvs\.[A-Za-z0-9_.-]{8,})/g;
 
 const HASH_8_HEX_RE = /^[0-9a-f]{8}$/;
