@@ -1,12 +1,12 @@
 # Node.js Debug Agent
 
 [![@ggaiteam/node-debug-agent](https://img.shields.io/npm/v/@ggaiteam/node-debug-agent.svg)](https://www.npmjs.com/package/@ggaiteam/node-debug-agent)
-![Tools](https://img.shields.io/badge/tools-110-blue)
+![Tools](https://img.shields.io/badge/tools-111-blue)
 ![Inspectors](https://img.shields.io/badge/inspectors-42-green)
 ![Node](https://img.shields.io/badge/Node.js-18%2B-339933)
 ![npm](https://img.shields.io/badge/npm-latest-CB3837)
 
-An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, metric history and trends, and more — **110 diagnostic tools across 42 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Node.js application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect heap, event loop, active handles, loaded modules, process info, database pools, Redis, Express/Fastify routes, Mongoose models, BullMQ queues, cluster workers, HTTP requests, metric history and trends, and more — **111 diagnostic tools across 42 inspectors**.
 
 ## Version Support
 
@@ -129,11 +129,11 @@ http://localhost:3000/agent
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists), zero-dependency syntax highlighting (JSON, SQL, shell, logs), and mobile layout (safe areas, on-screen keyboard scroll, 44x44 touch targets, sideways-scrolling code blocks)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **110 diagnostic tools** across **42 inspectors** (106 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **111 diagnostic tools** across **42 inspectors** (107 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - **Metric history and trends** — a flight recorder samples the process every 10 s (2 h kept) so the agent can answer "is it growing?"
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (110)
+## Inspectors & Tools (111)
 
 ### Runtime Inspector
 | Tool | Description |
@@ -255,6 +255,7 @@ app.use((req, res, next) => {
 |------|-------------|
 | `get_cluster_info` | Get Node.js cluster module information: isMaster/isPrimary, worker count, worker IDs, and per-worker status |
 | `get_worker_threads` | List Node.js worker_threads status: active worker threads, their thread IDs, resource limits, and message ports |
+| `get_thread_summary` | Threads of the process: OS thread count (Linux only, else null), the main thread, worker_threads Workers and cluster workers with their ids; states, daemon count and peak are null in Node; libuv threadpool size and active requests under `node` |
 
 ### Logging Inspector
 | Tool | Description |

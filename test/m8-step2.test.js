@@ -162,6 +162,56 @@ async function main() {
     }
   });
 
+  // ==================== get_thread_summary (new) ====================
+
+  await test('M8 step 2 get_thread_summary: default arguments return every common key, with null where Node cannot supply', async () => {
+    const res = await through('get_thread_summary');
+    assertKeys(res, commonKeys('get_thread_summary', ['total_threads', 'threads', 'threads_truncated', 'thread_states', 'daemon_threads', 'peak_threads']), 'get_thread_summary');
+    assert.strictEqual(res.thread_states, null, 'Node has no thread states');
+    assert.strictEqual(res.daemon_threads, null);
+    assert.strictEqual(res.peak_threads, null);
+    if (process.platform === 'linux') assert.strictEqual(typeof res.total_threads, 'number');
+    else assert.strictEqual(res.total_threads, null, 'no cheap OS thread count outside Linux');
+    assert.ok(Array.isArray(res.threads) && res.threads.length >= 1);
+    const main = res.threads.find((t) => t.kind === 'main');
+    assert.ok(main, 'the main thread is listed');
+    assert.strictEqual(main.id, require('worker_threads').threadId);
+    assert.ok('name' in main && 'state' in main && 'daemon' in main);
+    assert.strictEqual(typeof res.threads_truncated, 'number');
+    assert.ok(res.node && typeof res.node === 'object');
+    assert.strictEqual(res.node.is_main_thread, true);
+    assert.strictEqual(typeof res.node.thread_id, 'number');
+    assert.strictEqual(typeof res.node.worker_threads_count, 'number');
+    assert.ok(Array.isArray(res.node.worker_threads));
+    assert.strictEqual(typeof res.node.cluster_workers_count, 'number');
+    assert.strictEqual(typeof res.node.libuv_threadpool_size.size, 'number');
+    assert.strictEqual(typeof res.node.libuv_threadpool_size.configured, 'boolean');
+    assert.ok(typeof res.node.active_requests === 'object' && res.node.active_requests !== null);
+    assert.strictEqual(typeof res.node.active_handles, 'number');
+    assert.strictEqual(typeof res.node.cpu_count, 'number');
+    if (process.platform !== 'linux') assert.strictEqual(res.node.os_threads, null);
+  });
+
+  await test('M8 step 2 get_thread_summary: a real worker_threads Worker is listed with kind worker', async () => {
+    const { Worker } = require('worker_threads');
+    const worker = new Worker('setInterval(() => {}, 1000);', { eval: true });
+    try {
+      let res;
+      for (let i = 0; i < 100; i++) {
+        res = await through('get_thread_summary');
+        if (res.node.worker_threads_count >= 1) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(res.node.worker_threads_count >= 1, 'the worker was not seen through the active handles');
+      const listed = res.threads.filter((t) => t.kind === 'worker');
+      assert.strictEqual(listed.length, res.node.worker_threads_count);
+      assert.strictEqual(listed[0].id, worker.threadId);
+      assert.strictEqual(listed[0].state, null);
+    } finally {
+      await worker.terminate();
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

@@ -131,4 +131,109 @@ function formatResourceLimits(limits) {
   };
 }
 
+// ── get_thread_summary (M8 contract) ────────────────────────────
+// The threads the runtime can see: the main thread, worker_threads Workers and
+// cluster workers (through the active handles). Node has no thread states, no
+// daemon flag and no peak count, and no cheap OS thread count outside Linux
+// (/proc/self/status): those common keys are null, never dropped.
+const THREADS_LIMIT = 100;
+
+function osThreadCount() {
+  if (process.platform !== 'linux') return null;
+  try {
+    const status = require('fs').readFileSync('/proc/self/status', 'utf8');
+    const m = /^Threads:\s*(\d+)$/m.exec(status);
+    return m ? Number(m[1]) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Worker instances are not in process._getActiveHandles() on current Node, so the
+// worker_threads diagnostics channel (published with { worker } when a Worker is
+// created) records them; they leave on 'exit'. Workers created before the agent
+// loaded are not seen, and node.worker_tracking says so.
+const liveWorkers = new Set();
+(function trackWorkers() {
+  try {
+    const dc = require('diagnostics_channel');
+    dc.subscribe('worker_threads', ({ worker }) => {
+      if (!worker || typeof worker.on !== 'function') return;
+      liveWorkers.add(worker);
+      worker.on('exit', () => liveWorkers.delete(worker));
+    });
+  } catch (e) {
+    // No diagnostics channel: only what the active handles list is reported.
+  }
+})();
+
+function activeWorkerThreads() {
+  const byId = new Map();
+  for (const worker of liveWorkers) {
+    byId.set(worker.threadId, { thread_id: worker.threadId });
+  }
+  const handles = process._getActiveHandles ? process._getActiveHandles() : [];
+  for (const handle of handles) {
+    if (handle && handle.constructor && handle.constructor.name === 'Worker' && !byId.has(handle.threadId)) {
+      byId.set(handle.threadId, { thread_id: handle.threadId });
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.thread_id - b.thread_id);
+}
+
+function activeClusterWorkers() {
+  let cluster;
+  try { cluster = require('cluster'); } catch (e) { return []; }
+  return Object.values(cluster.workers || {}).map((w) => ({ id: w.id, pid: w.process && w.process.pid }));
+}
+
+debugTool('get_thread_summary', 'Threads of the process: OS thread count (Linux), the main thread, worker_threads Workers and cluster workers with their ids; no states in Node', {})(
+  async function getThreadSummary() {
+    const workerThreads = require('worker_threads');
+    const osThreads = osThreadCount();
+    const workers = activeWorkerThreads();
+    const clusterWorkers = activeClusterWorkers();
+
+    const all = [
+      { name: 'main', id: workerThreads.threadId, state: null, daemon: null, kind: 'main' },
+      ...workers.map((w) => ({ name: null, id: w.thread_id, state: null, daemon: null, kind: 'worker' })),
+      ...clusterWorkers.map((w) => ({ name: null, id: w.id, state: null, daemon: null, kind: 'cluster_worker', pid: w.pid })),
+    ];
+    const threads = all.slice(0, THREADS_LIMIT);
+
+    const activeRequests = {};
+    const requests = process._getActiveRequests ? process._getActiveRequests() : [];
+    for (const r of requests) {
+      const type = r && r.constructor ? r.constructor.name : 'unknown';
+      activeRequests[type] = (activeRequests[type] || 0) + 1;
+    }
+    const handles = process._getActiveHandles ? process._getActiveHandles() : [];
+
+    const threadpoolConfigured = process.env.UV_THREADPOOL_SIZE !== undefined && process.env.UV_THREADPOOL_SIZE !== '';
+    const threadpoolSize = threadpoolConfigured ? (parseInt(process.env.UV_THREADPOOL_SIZE, 10) || 4) : 4;
+
+    return {
+      total_threads: osThreads,
+      threads,
+      threads_truncated: all.length - threads.length,
+      thread_states: null,
+      daemon_threads: null,
+      peak_threads: null,
+      node: {
+        is_main_thread: workerThreads.isMainThread,
+        thread_id: workerThreads.threadId,
+        worker_threads_count: workers.length,
+        worker_threads: workers,
+        worker_tracking: 'worker_threads diagnostics channel (workers created after the agent loaded) plus the active handles',
+        cluster_workers_count: clusterWorkers.length,
+        libuv_threadpool_size: { size: threadpoolSize, configured: threadpoolConfigured },
+        active_requests: activeRequests,
+        active_handles: handles.length,
+        cpu_count: require('os').availableParallelism ? require('os').availableParallelism() : require('os').cpus().length,
+        os_threads: osThreads,
+      },
+    };
+  }
+);
+
 module.exports = {};
