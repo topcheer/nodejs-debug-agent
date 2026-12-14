@@ -306,7 +306,7 @@ async function main() {
     ['done', ''],
   ];
   const withBlankLines = FRAMES.map(([e, d]) => `event: ${e}\ndata: ${d}\n\n`).join('');
-  const withoutBlankLines = FRAMES.map(([e, d]) => `event: ${e}\ndata: ${d}\n`).join('');
+  const withHeartbeats = `: ping\n\n` + FRAMES.map(([e, d]) => `event: ${e}\ndata: ${d}\n\n`).join(': ping\n\n');
   const EXPECTED_CALLS = [
     ['user', 'What is the build info?'],
     ['stream-start'],
@@ -320,19 +320,13 @@ async function main() {
   for (const [label, stream, size] of [
     ['spec-compliant frames, one byte per read', withBlankLines, 1],
     ['spec-compliant frames, 7 bytes per read', withBlankLines, 7],
-    ['frames without the blank line, whole stream at once', withoutBlankLines, 100000],
-    ['frames without the blank line, one byte per read', withoutBlankLines, 1],
+    ['spec-compliant frames, whole stream at once', withBlankLines, 100000],
+    ['spec-compliant frames with : ping heartbeat comments', withHeartbeats, 5],
   ]) {
     await asyncTest(`page parser renders the stream: ${label}`, async () => {
       assert.deepStrictEqual(await runPageParser(stream, size), EXPECTED_CALLS);
     });
   }
-
-  await asyncTest('page parser flushes the pending event when the stream ends without a blank line', async () => {
-    const calls = await runPageParser('event: content\ndata: "tail"', 3);
-    assert.deepStrictEqual(calls.filter((c) => c[0] === 'content'), [['content', 'tail']]);
-    assert.deepStrictEqual(calls.filter((c) => c[0] === 'error'), []);
-  });
 
   await asyncTest('page parser surfaces an error event', async () => {
     const calls = await runPageParser('event: error\ndata: LLM API error: 401\n\n', 5);

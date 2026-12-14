@@ -392,7 +392,8 @@ function escapeHtml(text) {
 function renderMarkdown(text, doHighlight) {
   if (!text) return '';
   const codeBlocks = [];
-  let processed = text.replace(/\`\`\`(\\w*)\\n([\\s\\S]*?)\`\`\`/g, (m, lang, code) => {
+  const reCodeBlock = /\`\`\`(\\w*)\\n([\\s\\S]*?)\`\`\`/g;
+  let processed = text.replace(reCodeBlock, (m, lang, code) => {
     const idx = codeBlocks.length;
     codeBlocks.push({ lang: lang || '', code: code.replace(/\\n$/, '') });
     return '\\x00CODEBLOCK' + idx + '\\x00';
@@ -529,7 +530,6 @@ function renderInline(text) {
   t = t.replace(/(?<![\\w>])(__[A-Za-z0-9]+__)(?![\\w<])/g, '<code>$1</code>');
   t = t.replace(/(?<![\\w>])__([^_]+)__(?!\\w)/g, '<strong>$1</strong>');
   t = t.replace(/(?<!\\*)\\*([^*]+)\\*(?!\\*)/g, '<em>$1</em>');
-  // underscores inside identifiers (get_build_info, heap_used) are not emphasis
   t = t.replace(/(?<![\\w>])_([^_]+)_(?!\\w)/g, '<em>$1</em>');
   t = t.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   t = t.replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
@@ -724,55 +724,6 @@ async function sendMessage() {
     let currentData = '';
     let streamDone = false;
 
-    // Handles one SSE event. Called on the blank line that ends a frame, on the
-    // next "event:" line and at the end of the stream, so a server that omits the
-    // blank line (not SSE-spec compliant) still renders.
-    function dispatchEvent() {
-      if (currentEvent === 'content') {
-        let chunk;
-        try { chunk = JSON.parse(currentData); }
-        catch(e) { chunk = currentData; }
-        appendContentChunk(chunk);
-      } else if (currentEvent === 'tool_start') {
-        const name = currentData;
-        badgeMap[name] = addToolBadge(name);
-      } else if (currentEvent === 'tool_result') {
-        const colonIdx = currentData.indexOf(':');
-        const name = colonIdx > 0 ? currentData.substring(0, colonIdx).trim() : currentData;
-        completeToolBadge(badgeMap[name], name, true);
-      } else if (currentEvent === 'done') {
-        streamDone = true;
-      } else if (currentEvent === 'context_compressed') {
-        try {
-          const info = JSON.parse(currentData);
-          addSystemNotice('Context auto-compressed: ' + info.originalTokens + ' to ~' + info.compressedTokens + ' tokens (' + info.removedRounds + ' old rounds removed)');
-        } catch(e) {
-          addSystemNotice('Context auto-compressed');
-        }
-      } else if (currentEvent === 'error') {
-        addError(currentData);
-      }
-      currentEvent = '';
-      currentData = '';
-    }
-
-    function consumeLine(line) {
-      const trimmed = line.replace(/\\r$/, '');
-      if (trimmed.startsWith(':')) {
-        return;
-      } else if (trimmed.startsWith('event:')) {
-        // A new event line ends the previous frame even without the blank line.
-        if (currentEvent) dispatchEvent();
-        currentEvent = trimmed.substring(6).trim();
-      } else if (trimmed.startsWith('data:')) {
-        const dataPart = trimmed.substring(5);
-        if (currentData.length > 0) currentData += '\\n';
-        currentData += dataPart.startsWith(' ') ? dataPart.substring(1) : dataPart;
-      } else if (trimmed === '') {
-        dispatchEvent();
-      }
-    }
-
     while (!streamDone) {
       const {done, value} = await reader.read();
       if (done) break;
@@ -781,15 +732,47 @@ async function sendMessage() {
       const lines = buffer.split('\\n');
       buffer = lines.pop();
 
-      for (const line of lines) consumeLine(line);
+      for (const line of lines) {
+        const trimmed = line.replace(/\\r$/, '');
+        if (trimmed.startsWith(':')) {
+          continue;
+        }
+        if (trimmed.startsWith('event:')) {
+          currentEvent = trimmed.substring(6).trim();
+        } else if (trimmed.startsWith('data:')) {
+          const dataPart = trimmed.substring(5);
+          if (currentData.length > 0) currentData += '\\n';
+          currentData += dataPart.startsWith(' ') ? dataPart.substring(1) : dataPart;
+        } else if (trimmed === '') {
+          if (currentEvent === 'content') {
+            let chunk;
+            try { chunk = JSON.parse(currentData); }
+            catch(e) { chunk = currentData; }
+            appendContentChunk(chunk);
+          } else if (currentEvent === 'tool_start') {
+            const name = currentData;
+            badgeMap[name] = addToolBadge(name);
+          } else if (currentEvent === 'tool_result') {
+            const colonIdx = currentData.indexOf(':');
+            const name = colonIdx > 0 ? currentData.substring(0, colonIdx).trim() : currentData;
+            completeToolBadge(badgeMap[name], name, true);
+          } else if (currentEvent === 'done') {
+            streamDone = true;
+          } else if (currentEvent === 'context_compressed') {
+            try {
+              const info = JSON.parse(currentData);
+              addSystemNotice('Context auto-compressed: ' + info.originalTokens + ' to ~' + info.compressedTokens + ' tokens (' + info.removedRounds + ' old rounds removed)');
+            } catch(e) {
+              addSystemNotice('Context auto-compressed');
+            }
+          } else if (currentEvent === 'error') {
+            addError(currentData);
+          }
+          currentEvent = '';
+          currentData = '';
+        }
+      }
     }
-    // A stream that ends without a trailing newline still carries an unfinished
-    // line and one pending event.
-    if (buffer) {
-      consumeLine(buffer);
-      buffer = '';
-    }
-    if (currentEvent) dispatchEvent();
     finalizeAgentContent();
     if (controller.signal.aborted) {
       addSystemNotice('Stopped');

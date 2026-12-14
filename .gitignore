@@ -8,4 +8,4 @@ __pycache__/
 demo-recordings/
 node_modules/
 npm-debug.log*
-test/page.html
+page-tests/page.html

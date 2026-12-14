@@ -88,15 +88,24 @@ class DebugEngine {
    * @param {string} userMessage
    * @param {string} sessionId
    * @param {object} callback - { onContent, onToolStart, onToolResult, onComplete, onError, onContextCompressed }
-   * @param {AbortSignal|Function} [signal] - Optional cancel flag (e.g. per-request AbortSignal from middleware).
    */
-  async chat(userMessage, sessionId, callback, signal) {
+  async chat(userMessage, sessionId, callback) {
+    return this._chatWithCancel(userMessage, sessionId, callback, null);
+  }
+
+  /**
+   * Package-internal entry point used by middleware to plumb a per-request
+   * cancel flag (AbortSignal or predicate) into the tool loop without changing
+   * the public 3-argument `chat()` signature.
+   */
+  async _chatWithCancel(userMessage, sessionId, callback, signal) {
+    const hasCancel = Boolean(signal);
     const isCancelled = toCancelCheck(signal);
     try {
       const session = this._getOrCreateSession(sessionId);
       session.addMessage({ role: 'user', content: userMessage });
 
-      await this._runToolLoop(session, callback, isCancelled);
+      await this._runToolLoop(session, callback, isCancelled, hasCancel);
     } catch (e) {
       if (!isCancelled()) {
         callback.onError('Internal error: ' + redactString(e && e.message ? e.message : String(e)));
@@ -159,14 +168,15 @@ class DebugEngine {
 
   // ==================== Core Tool-Calling Loop ====================
 
-  async _runToolLoop(session, callback, isCancelled = () => false) {
+  async _runToolLoop(session, callback, isCancelled = () => false, hasCancel = false) {
     const maxRounds = this.config.llm.maxToolRounds;
     const llmConfig = this.config.llm;
     const systemPrompt = this.systemPrompt;
     const tools = this.tools.allSchemas();
 
     for (let round = 0; round < maxRounds; round++) {
-      // Checkpoint 1 (C1.6): before each model call.
+      // Checkpoint 1 (C1.6): yield so pending disconnect I/O events fire before each model call.
+      if (hasCancel) await yieldToEventLoop();
       if (isCancelled()) return;
 
       // ── Check if context compression is needed ──
@@ -179,6 +189,7 @@ class DebugEngine {
           callback.onContextCompressed(
             result.originalTokens, result.compressedTokens, result.removedRounds);
         }
+        if (hasCancel) await yieldToEventLoop();
         if (isCancelled()) return;
       }
 
@@ -244,13 +255,14 @@ class DebugEngine {
       // with no intervening messages.
       session.addMessage({ role: 'assistant', content: contentBuilder, tool_calls: toolCalls });
 
-      const cancelled = await this._executeToolCalls(session, callback, toolCalls, isCancelled);
+      const cancelled = await this._executeToolCalls(session, callback, toolCalls, isCancelled, hasCancel);
       if (cancelled) return;
 
       // Loop continues → LLM will analyze tool results in the next round
     }
 
     // Checkpoint 3 (C1.6): before the final summary.
+    if (hasCancel) await yieldToEventLoop();
     if (isCancelled()) return;
 
     // ── Reached max rounds — force a final summary ──
@@ -320,7 +332,7 @@ class DebugEngine {
    * onToolResult) and the tool messages appended to the session always follow
    * the original call order.
    */
-  async _executeToolCalls(session, callback, toolCalls, isCancelled = () => false) {
+  async _executeToolCalls(session, callback, toolCalls, isCancelled = () => false, hasCancel = false) {
     const parsed = toolCalls.map((tc) => {
       let args = {};
       try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) {}
@@ -328,9 +340,10 @@ class DebugEngine {
     });
 
     for (let i = 0; i < parsed.length;) {
-      // Checkpoint 2 (C1.6 / C1.7): before starting the next call (including
-      // right after the previous tool call ended). Unexecuted calls are paired
-      // with {"error":"cancelled by user"} so history remains valid.
+      // Checkpoint 2 (C1.6 / C1.7): yield to the event loop so socket close
+      // events are delivered even across fast synchronous-ish tools, then skip
+      // remaining calls and pair them with {"error":"cancelled by user"}.
+      if (hasCancel) await yieldToEventLoop();
       if (isCancelled()) {
         for (let j = i; j < parsed.length; j++) {
           session.addMessage({
@@ -371,14 +384,16 @@ class DebugEngine {
       }
 
       // Run concurrently with a bounded pool; keep each result at its call index.
-      // Check the cancel flag before picking each queued call so a disconnect while
-      // the first wave is running skips later queued calls without interrupting
-      // already-running tools (C1.6).
+      // Yield to the event loop before claiming each queued call so fast tools
+      // do not starve libuv I/O polling (disconnect detection), without
+      // interrupting any already-running tool (C1.6).
       const results = new Array(run.length);
       let next = 0;
       const worker = async () => {
-        while (next < run.length) {
-          if (isCancelled()) break;
+        for (;;) {
+          if (next >= run.length) break;
+          if (hasCancel) await yieldToEventLoop();
+          if (isCancelled() || next >= run.length) break;
           const idx = next++;
           callback.onToolStart(run[idx].toolName, run[idx].tc.function.arguments);
           results[idx] = await this._runOneToolCall(run[idx].toolName, run[idx].args);
@@ -404,6 +419,7 @@ class DebugEngine {
       i = end;
     }
 
+    if (hasCancel) await yieldToEventLoop();
     return isCancelled();
   }
 }
@@ -416,9 +432,17 @@ const MAX_CONCURRENT_READ_ONLY_TOOLS = 4;
 const CANCELLED_TOOL_RESULT = JSON.stringify({ error: 'cancelled by user' });
 
 /**
- * Normalize an optional cancel flag into a zero-arg predicate.
- * Accepts an AbortSignal (same convention as M5's ToolRegistry.execute), a
- * function `() => boolean`, or omitted (library callers see no change).
+ * Yield once to the Node.js event loop (check phase -> next poll phase) so
+ * pending client-disconnect events on the HTTP response socket are observed
+ * even when fast tools resolve back-to-back on the microtask queue.
+ */
+function yieldToEventLoop() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+/**
+ * Normalize an internal cancel flag into a zero-arg predicate.
+ * Accepts an AbortSignal, a predicate `() => boolean`, or null/undefined.
  */
 function toCancelCheck(signal) {
   if (!signal) return () => false;

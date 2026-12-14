@@ -361,7 +361,7 @@ async function runChat(engine, res, message, sid) {
   });
 
   try {
-    await engine.chat(message, sid, callback, cancelController.signal);
+    await engine._chatWithCancel(message, sid, callback, cancelController.signal);
   } catch (e) {
     if (!isCancelled()) {
       callback.onError('Internal error: ' + e.message);

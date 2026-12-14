@@ -23,7 +23,7 @@
 const assert = require('assert');
 const http = require('http');
 const vm = require('vm');
-const { loadPage } = require('./harness');
+const { loadPage } = require('../page-tests/harness');
 
 const {
   AgentConfig, DebugEngine, ToolDefinition, registry,
@@ -34,8 +34,17 @@ const { render, CHAT_HTML } = require('../src/web/chat-page');
 
 let passed = 0;
 let failed = 0;
+let currentTest = '(setup)';
+
+// Overall watchdog: turns any unexpected hang into a named non-zero exit.
+const WATCHDOG_MS = 30000;
+const watchdog = setTimeout(() => {
+  console.error(`\n  FATAL: test/chat-page-m7.test.js timed out after ${WATCHDOG_MS} ms during: ${currentTest}\n`);
+  process.exit(1);
+}, WATCHDOG_MS);
 
 function test(name, fn) {
+  currentTest = name;
   try {
     fn();
     passed++;
@@ -48,6 +57,7 @@ function test(name, fn) {
 }
 
 async function asyncTest(name, fn) {
+  currentTest = name;
   try {
     await fn();
     passed++;
@@ -61,12 +71,21 @@ async function asyncTest(name, fn) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitFor(cond, timeoutMs = 3000) {
+function withTimeout(promise, timeoutMs, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs} ms waiting for ${label}`)), timeoutMs);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function waitFor(cond, timeoutMs = 3000, label = 'condition') {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const v = cond();
     if (v) return v;
-    if (Date.now() > deadline) throw new Error('waitFor timed out');
+    if (Date.now() > deadline) throw new Error(`waitFor timed out (${label})`);
     await sleep(10);
   }
 }
@@ -78,7 +97,7 @@ function listen(server) {
         port: server.address().port,
         async close() {
           server.closeAllConnections && server.closeAllConnections();
-          await new Promise((r) => server.close(r));
+          await withTimeout(new Promise((r) => server.close(r)), 3000, 'server.close').catch(() => {});
         },
       });
     });
@@ -603,6 +622,10 @@ async function main() {
     assert.strictEqual(middlewareMod._sources.sseHeartbeatMs, 15000);
   });
 
+  test('C1.7: public DebugEngine.chat signature stays 3 parameters', () => {
+    assert.strictEqual(DebugEngine.prototype.chat.length, 3, 'DebugEngine.chat must keep its 3-parameter public signature');
+  });
+
   const llmSrv = await startConfigurableLlmServer();
   const handler = createHttpHandler(new AgentConfig({
     enabled: true,
@@ -627,9 +650,9 @@ async function main() {
   }));
   const sharedEngine = middlewareMod.getEngine();
 
-  function postChatStream(port, payload) {
+  function postChatStream(port, payload, timeoutMs = 5000) {
     const body = JSON.stringify(payload);
-    return new Promise((resolve, reject) => {
+    return withTimeout(new Promise((resolve, reject) => {
       const req = http.request({
         host: '127.0.0.1',
         port,
@@ -643,7 +666,17 @@ async function main() {
       req.on('error', reject);
       req.write(body);
       req.end();
-    });
+    }), timeoutMs, 'postChatStream response headers');
+  }
+
+  function readAllResponse(res, timeoutMs = 5000) {
+    return withTimeout(new Promise((resolve, reject) => {
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { buf += c; });
+      res.on('end', () => resolve(buf));
+      res.on('error', reject);
+    }), timeoutMs, 'response stream end');
   }
 
   try {
@@ -710,16 +743,17 @@ async function main() {
       try {
         const { req, res } = await postChatStream(appSrv.port, { message: 'start turn', sessionId });
         assert.strictEqual(res.statusCode, 200);
-        await tool1Started;
+        await withTimeout(tool1Started, 5000, 'tool1Started');
 
         // Disconnect the client while tool 1 is still in flight.
         req.destroy();
         await sleep(80);
         // Tool 1 is NOT interrupted by disconnect (C1.6); release it now.
         releaseTool1();
+        releaseTool1 = null;
 
         const session = sharedEngine.sessions.get(sessionId);
-        await waitFor(() => session && session.messages.filter((m) => m.role === 'tool').length === 2);
+        await waitFor(() => session && session.messages.filter((m) => m.role === 'tool').length === 2, 5000, '2 tool messages');
         await sleep(100);
 
         assert.strictEqual(tool1Calls, 1, 'tool 1 ran once and finished');
@@ -735,17 +769,13 @@ async function main() {
 
         // Follow-up request in the same session must succeed and be accepted by the strict mock LLM.
         const follow = await postChatStream(appSrv.port, { message: 'next turn', sessionId });
-        const body = await new Promise((resolve) => {
-          let buf = '';
-          follow.res.setEncoding('utf8');
-          follow.res.on('data', (c) => { buf += c; });
-          follow.res.on('end', () => resolve(buf));
-        });
+        const body = await readAllResponse(follow.res);
         assert.strictEqual(follow.res.statusCode, 200);
         assert.ok(body.includes('follow-up accepted'), 'follow-up reply missing: ' + body);
         assert.ok(body.includes('event: done'), 'follow-up did not finish');
         assert.strictEqual(llmSrv.requests.length, 2, 'exactly one follow-up LLM call');
       } finally {
+        if (releaseTool1) releaseTool1();
         registry.tools.delete(tool1Name);
         registry.tools.delete(tool2Name);
       }
@@ -785,15 +815,16 @@ async function main() {
       try {
         const { req, res } = await postChatStream(appSrv.port, { message: 'hang model', sessionId });
         assert.strictEqual(res.statusCode, 200);
-        await chunkSent;
+        await withTimeout(chunkSent, 5000, 'chunkSent');
 
         // Client disconnects while model stream is still open.
         req.destroy();
         await sleep(80);
         finishModelStream();
+        finishModelStream = null;
 
         const session = sharedEngine.sessions.get(sessionId);
-        await waitFor(() => session && session.messages.some((m) => m.role === 'tool'));
+        await waitFor(() => session && session.messages.some((m) => m.role === 'tool'), 5000, 'cancelled tool msg');
         await sleep(100);
 
         assert.strictEqual(toolCallsCount, 0, 'tool must not execute once client has disconnected');
@@ -803,6 +834,7 @@ async function main() {
         assert.strictEqual(toolMsgs[0].tool_call_id, 'call_hang');
         assert.deepStrictEqual(JSON.parse(toolMsgs[0].content), { error: 'cancelled by user' });
       } finally {
+        if (finishModelStream) finishModelStream();
         registry.tools.delete(toolName);
       }
     });
@@ -847,13 +879,13 @@ async function main() {
 
       try {
         const { req } = await postChatStream(appSrv.port, { message: 'batch', sessionId });
-        await wave1Ready;
+        await withTimeout(wave1Ready, 5000, 'wave1Ready');
         req.destroy();
         await sleep(80);
-        for (const r of releases) r();
+        for (const r of releases.splice(0)) r();
 
         const session = sharedEngine.sessions.get(sessionId);
-        await waitFor(() => session && session.messages.filter((m) => m.role === 'tool').length === 6);
+        await waitFor(() => session && session.messages.filter((m) => m.role === 'tool').length === 6, 5000, '6 batch tool msgs');
         await sleep(100);
 
         assert.strictEqual(ran, 4, `only wave 1 (4 calls) should execute, got ${ran}`);
@@ -863,8 +895,91 @@ async function main() {
         for (let i = 0; i < 4; i++) assert.deepStrictEqual(JSON.parse(toolMsgs[i].content), { idx: i });
         for (let i = 4; i < 6; i++) assert.deepStrictEqual(JSON.parse(toolMsgs[i].content), { error: 'cancelled by user' });
       } finally {
+        for (const r of releases.splice(0)) r();
         for (const n of names) registry.tools.delete(n);
       }
+    });
+
+    // 3c2. Batch of 60 fast synchronous-ish read-only tools (mirrors stop_probe.py --count 60):
+    //      disconnecting on the first tool_start must cancel most of the batch (event loop yields
+    //      let res.on('close') fire instead of running all 60 calls in one microtask chain).
+    await asyncTest('C1.4 C1.6 C1.7: fast-tool batch (60 calls) detects client disconnect before executing the whole batch', async () => {
+      const count = 60;
+      const sessionId = 'm7-disconnect-fast-batch';
+
+      llmSrv.setHandler((payload, _req, res, callNo) => {
+        if (callNo === 1) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          writeSseChunk(res, {
+            role: 'assistant',
+            content: null,
+            tool_calls: Array.from({ length: count }, (_, i) => ({
+              index: i,
+              id: `fast_${i}`,
+              type: 'function',
+              function: { name: 'get_build_info', arguments: '{}' },
+            })),
+          });
+          writeSseChunk(res, {}, 'tool_calls');
+        } else {
+          const msgs = payload.messages || [];
+          const assistantIdx = msgs.findIndex((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+          const expectedIds = assistantIdx >= 0 ? msgs[assistantIdx].tool_calls.map((tc) => tc.id) : [];
+          const actualIds = assistantIdx >= 0
+            ? msgs.slice(assistantIdx + 1, assistantIdx + 1 + expectedIds.length)
+              .filter((m) => m.role === 'tool').map((m) => m.tool_call_id)
+            : [];
+          if (assistantIdx < 0 || JSON.stringify(expectedIds) !== JSON.stringify(actualIds)) {
+            res.writeHead(400);
+            res.end('unpaired tool history');
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          writeSseChunk(res, { role: 'assistant', content: 'fast-follow-ok' });
+          writeSseChunk(res, {}, 'stop');
+        }
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+
+      const { req, res } = await postChatStream(appSrv.port, { message: 'run 60 fast tools', sessionId });
+      assert.strictEqual(res.statusCode, 200);
+
+      // Disconnect as soon as the first tool_start frame arrives.
+      await withTimeout(new Promise((resolve, reject) => {
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          buf += chunk;
+          if (buf.includes('event: tool_start')) {
+            req.destroy();
+            resolve();
+          }
+        });
+        res.on('end', () => reject(new Error('stream ended before first tool_start')));
+        res.on('error', () => resolve());
+      }), 5000, 'first tool_start on fast batch');
+
+      const session = sharedEngine.sessions.get(sessionId);
+      await waitFor(() => session && session.messages.filter((m) => m.role === 'tool').length === count, 5000, '60 fast tool msgs');
+      await sleep(150);
+
+      assert.strictEqual(llmSrv.requests.length, 1, 'no second LLM request after client disconnected');
+      const toolMsgs = session.messages.filter((m) => m.role === 'tool');
+      assert.strictEqual(toolMsgs.length, count, 'all 60 tool calls paired');
+      const cancelledCount = toolMsgs.filter((m) => {
+        try { return JSON.parse(m.content).error === 'cancelled by user'; } catch (_) { return false; }
+      }).length;
+      const executedCount = count - cancelledCount;
+      assert.ok(cancelledCount > 0, `expected cancelled fast tool calls, got 0 (${executedCount} executed)`);
+      assert.ok(executedCount <= count / 2, `too many fast tools executed after disconnect: ${executedCount}/${count}`);
+
+      // Follow-up in same session must be accepted with paired history.
+      const follow = await postChatStream(appSrv.port, { message: 'after fast stop', sessionId });
+      const body = await readAllResponse(follow.res);
+      assert.strictEqual(follow.res.statusCode, 200);
+      assert.ok(body.includes('fast-follow-ok'), 'follow-up failed: ' + body);
+      assert.strictEqual(llmSrv.requests.length, 2);
     });
 
     // 3d. Checkpoint before final summary (maxToolRounds = 1).
@@ -897,17 +1012,19 @@ async function main() {
 
       try {
         const { req } = await postChatStream(appSrv.port, { message: 'one round', sessionId });
-        await started;
+        await withTimeout(started, 5000, 'last round tool started');
         req.destroy();
         await sleep(80);
         releaseTool();
+        releaseTool = null;
 
         const session = sharedEngine.sessions.get(sessionId);
-        await waitFor(() => session && session.messages.some((m) => m.role === 'tool'));
+        await waitFor(() => session && session.messages.some((m) => m.role === 'tool'), 5000, 'last round tool msg');
         await sleep(120);
 
         assert.strictEqual(llmSrv.requests.length, 1, 'final summary model request must be skipped');
       } finally {
+        if (releaseTool) releaseTool();
         sharedEngine.config.llm.maxToolRounds = prevRounds;
         registry.tools.delete(toolName);
       }
@@ -931,12 +1048,7 @@ async function main() {
 
       try {
         const { res } = await postChatStream(appSrv.port, { message: 'slow model', sessionId });
-        const raw = await new Promise((resolve) => {
-          let buf = '';
-          res.setEncoding('utf8');
-          res.on('data', (c) => { buf += c; });
-          res.on('end', () => resolve(buf));
-        });
+        const raw = await readAllResponse(res);
         assert.strictEqual(res.statusCode, 200);
         assert.ok(raw.includes(': ping\n\n'), 'expected : ping heartbeat in stream: ' + JSON.stringify(raw));
         assert.ok(raw.includes('after silence'), 'expected model content after heartbeat');
@@ -992,10 +1104,11 @@ async function main() {
 
       try {
         const chatPromise = middlewareMod._runChat(engine, fakeRes, 'hello', 'm7-write-fail');
-        await waitFor(() => writeAttempts >= 1 && typeof releaseModel === 'function');
+        await waitFor(() => writeAttempts >= 1 && typeof releaseModel === 'function', 5000, 'write fail + releaseModel');
         await sleep(30);
         releaseModel();
-        await chatPromise;
+        releaseModel = null;
+        await withTimeout(chatPromise, 5000, 'write-fail chatPromise');
 
         assert.strictEqual(modelCalls, 1, 'no second model call after failed write');
         assert.strictEqual(toolRuns, 0, 'tool did not run once failed write set cancel flag');
@@ -1004,6 +1117,7 @@ async function main() {
         assert.ok(toolMsg, 'cancelled tool call still recorded');
         assert.deepStrictEqual(JSON.parse(toolMsg.content), { error: 'cancelled by user' });
       } finally {
+        if (releaseModel) releaseModel();
         middlewareMod._sources.sseHeartbeatMs = prevHb;
         registry.tools.delete(toolName);
       }
@@ -1058,29 +1172,29 @@ async function main() {
 
       try {
         const ac = new AbortController();
-        const resp = await fetch(`http://127.0.0.1:${expSrv.port}/agent/api/chat`, {
+        const resp = await withTimeout(fetch(`http://127.0.0.1:${expSrv.port}/agent/api/chat`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message: 'via express', sessionId }),
           signal: ac.signal,
-        });
+        }), 5000, 'express fetch headers');
         assert.strictEqual(resp.status, 200);
         const reader = resp.body.getReader();
-        await t1Started;
+        await withTimeout(t1Started, 5000, 'express t1Started');
         // Consume the tool_start frame so the next read() is pending when we abort.
-        const firstChunk = await reader.read();
+        const firstChunk = await withTimeout(reader.read(), 5000, 'express firstChunk');
         assert.strictEqual(firstChunk.done, false);
         const readPromise = reader.read().catch((err) => err);
 
         ac.abort();
-        const aborted = await readPromise;
+        const aborted = await withTimeout(readPromise, 5000, 'express abort read');
         assert.strictEqual(aborted.name, 'AbortError');
         await sleep(80);
         releaseT1();
         releaseT1 = null;
 
         const session = sharedEngine.sessions.get(sessionId);
-        await waitFor(() => session && session.messages.filter((m) => m.role === 'tool').length === 2);
+        await waitFor(() => session && session.messages.filter((m) => m.role === 'tool').length === 2, 5000, 'express 2 tool msgs');
         await sleep(80);
 
         assert.strictEqual(t1Runs, 1);
@@ -1129,11 +1243,13 @@ async function main() {
     await llmSrv.close();
   }
 
+  clearTimeout(watchdog);
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }
 
 main().catch((e) => {
+  clearTimeout(watchdog);
   console.error('Test runner error:', e);
   process.exit(1);
 });
