@@ -162,6 +162,22 @@ test('C1.5: a normal reply arrives complete, heartbeat comment lines are ignored
   assert.equal(calls[0].url, '/agent/api/chat', 'B1: the request goes to the base path the browser shows');
 });
 
+test('C3.3: a visible-viewport resize scrolls the conversation back to the bottom', async () => {
+  const stream = fakeStream();
+  const {h} = open(stream);
+  const {finished} = await startSend(h, stream, 'scroll me');
+  const box = h.chatContainer;
+  box.scrollHeight = 5000;
+  box.scrollTop = 100;
+  assert.notEqual(box.scrollTop, box.scrollHeight, 'the conversation starts away from the bottom');
+
+  h.visualViewport.dispatchEvent('resize');
+
+  assert.equal(box.scrollTop, box.scrollHeight, 'C3.3: the conversation is scrolled to the bottom');
+  stream.push(contentFrame('lo') + sseFrame('done', ''));
+  await finished;
+});
+
 test('C2.4 C2.3: after the reply is finalized the code block is highlighted and copy still copies the raw code', async () => {
   const stream = fakeStream();
   const {h} = open(stream);

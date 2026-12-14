@@ -264,7 +264,7 @@ async function main() {
       TextDecoder, JSON, AbortController,
       input: { value: 'What is the build info?', style: {}, focus: () => {} },
       sendBtn: {},
-      sessionId: 'session-test', isStreaming: false, currentAbortController: null, BASE_PATH: '/agent',
+      sessionId: 'session-test', isStreaming: false, activeController: null, BASE_PATH: '/agent',
       setSendState: () => {},
       agentHeaders: () => ({}),
       addUserMessage: (t) => calls.push(['user', t]),

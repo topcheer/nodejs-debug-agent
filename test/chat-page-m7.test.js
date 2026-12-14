@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * M7 chat page & server disconnect tests (Step 1: B1/B2, U1/U2, C1.1-C1.7, C3.1-C3.4).
+ * M7 chat page & server disconnect tests (B1/B2, U1/U2, C1.1-C1.7, C2.1-C2.7, C3.1-C3.5).
  *
  * Covers:
  *  - Static assertions on the rendered chat page HTML (each test name carries its clause ID).
@@ -23,6 +23,7 @@
 const assert = require('assert');
 const http = require('http');
 const vm = require('vm');
+const { loadPage } = require('./harness');
 
 const {
   AgentConfig, DebugEngine, ToolDefinition, registry,
@@ -338,7 +339,7 @@ function startConfigurableLlmServer() {
 }
 
 async function main() {
-  console.log('\n  Running nodejs-debug-agent M7 Step 1 tests\n');
+  console.log('\n  Running nodejs-debug-agent M7 chat page & server disconnect tests\n');
 
   const html = render('/custom-ignored');
 
@@ -405,7 +406,23 @@ async function main() {
     assert.ok(html.includes('-webkit-overflow-scrolling: touch'), 'missing -webkit-overflow-scrolling: touch');
   });
 
-  test('C1.1-C3.4: inline script compiles cleanly in vm', () => {
+  test('C2.1 C2.2 C2.6: page defines highlight(code, lang), all seven tok- classes in script and CSS, and 20000 limit', () => {
+    assert.ok(html.includes('function highlight('), 'missing function highlight(');
+    assert.ok(html.includes('20000'), 'missing 20000-character limit');
+    for (const cls of ['tok-k', 'tok-s', 'tok-n', 'tok-c', 'tok-t', 'tok-l', 'tok-f']) {
+      assert.ok(new RegExp(`\\.${cls}\\s*\\{`).test(html), `missing CSS rule for .${cls}`);
+      assert.ok(html.includes(`'${cls}'`) || html.includes(`"${cls}"`), `missing script class ${cls}`);
+    }
+  });
+
+  test('C3.5: tool badges clip tool name on one line with ellipsis and collapse overflow into +N', () => {
+    assert.ok(html.includes('text-overflow: ellipsis'), 'missing text-overflow: ellipsis on tool-name');
+    assert.ok(html.includes('tool-badge-hidden'), 'missing tool-badge-hidden class');
+    assert.ok(html.includes('tool-badge-more'), 'missing tool-badge-more class');
+    assert.ok(html.includes('updateToolBadgesCollapse('), 'missing updateToolBadgesCollapse(');
+  });
+
+  test('C1.1-C3.5: inline script compiles cleanly in vm', () => {
     const script = (html.match(new RegExp('<script>([\\s\\S]*?)</script>')) || [])[1] || '';
     assert.ok(script.length > 1000);
     assert.doesNotThrow(() => new vm.Script(script));
@@ -536,6 +553,47 @@ async function main() {
     dom.chatContainer.scrollTop = 100;
     dom.visualViewport.dispatchEvent('resize');
     assert.strictEqual(dom.chatContainer.scrollTop, 950);
+  });
+
+  test('C2.3 behavior: blocks stay plain during streaming, highlight on finalize, and >20000 chars stay plain', () => {
+    const h = loadPage(html);
+    const md = '```json\n{"a": 1}\n```';
+    const streamingHtml = h.page.renderMarkdown(md);
+    assert.ok(!streamingHtml.includes('tok-'), 'streaming render must stay plain: ' + streamingHtml);
+    const finalHtml = h.page.renderMarkdown(md, true);
+    assert.ok(finalHtml.includes('tok-k') && finalHtml.includes('tok-n'), 'finalized render must highlight: ' + finalHtml);
+
+    // Block > 20000 chars stays plain even in highlight() and finalized renderMarkdown().
+    const huge = '{"k": "' + 'x'.repeat(20005) + '"}';
+    assert.ok(!h.page.highlight(huge, 'json').includes('tok-'), 'highlight() must leave >20000 chars plain');
+    const hugeHtml = h.page.renderMarkdown('```json\n' + huge + '\n```', true);
+    assert.ok(!hugeHtml.includes('tok-'), 'wrapCodeBlock must leave >20000 chars plain');
+  });
+
+  test('C3.5 behavior: tool badges beyond two rows collapse into +N and expand when clicked', () => {
+    const h = loadPage(html);
+    // Simulate 5 badges laid out across 3 rows (offsetTop 0, 0, 30, 30, 60).
+    const tops = [0, 0, 30, 30, 60];
+    const badges = [];
+    for (let i = 0; i < 5; i++) {
+      const b = h.page.addToolBadge('tool_' + i);
+      b.offsetTop = tops[i];
+      badges.push(b);
+    }
+    const container = h.body.querySelector('.tool-badges');
+    assert.ok(container, 'tool-badges container created');
+    // Re-run collapse after setting simulated layout offsetTop values.
+    h.page.updateToolBadgesCollapse(container);
+    const more = container.querySelector('.tool-badge-more');
+    assert.ok(more, 'overflow creates +N badge');
+    assert.strictEqual(more.textContent, '+1');
+    assert.strictEqual(badges[4].classList.contains('tool-badge-hidden'), true);
+    assert.strictEqual(badges[0].classList.contains('tool-badge-hidden'), false);
+
+    // Tapping +N reveals all hidden badges and removes the +N badge.
+    more.click();
+    assert.strictEqual(badges[4].classList.contains('tool-badge-hidden'), false);
+    assert.strictEqual(container.querySelector('.tool-badge-more'), null);
   });
 
   // ==================== 3. Server disconnect & heartbeat tests (C1.4-C1.7) ====================
