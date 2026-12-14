@@ -163,6 +163,93 @@ async function main() {
     await through('stop_cpu_profile');
   });
 
+  // ==================== get_warnings (new, contract) ====================
+
+  const WARNING_KEYS = ['count', 'total_captured', 'warnings', 'filters'];
+
+  await test('M8 step 3 get_warnings: a deprecation warning really emitted is captured with file, line and timestamp; default arguments return every common key', async () => {
+    const marker = `m8 deprecation ${Date.now()}`;
+    function m8EmitSite() {
+      process.emitWarning(marker, 'DeprecationWarning', 'M8PROBE1');
+    }
+    m8EmitSite();
+    process.emitWarning(`${marker} experimental`, 'ExperimentalWarning');
+    await new Promise((r) => setTimeout(r, 30));
+
+    const res = await through('get_warnings');
+    assertKeys(res, commonKeys('get_warnings', WARNING_KEYS), 'get_warnings');
+    assert.strictEqual(typeof res.count, 'number');
+    assert.strictEqual(typeof res.total_captured, 'number');
+    assert.strictEqual(res.total_captured, res.count, 'no limit or category: everything in the buffer is returned');
+    assert.ok(Array.isArray(res.warnings));
+    assert.strictEqual(res.filters, null, 'Node has no warning filter list');
+    const mine = res.warnings.filter((w) => w.message === marker);
+    assert.strictEqual(mine.length, 1, 'the deprecation warning is in the buffer');
+    const w = mine[0];
+    for (const k of ['message', 'category', 'file', 'line', 'timestamp']) assert.ok(k in w, `warning misses ${k}`);
+    assert.strictEqual(w.category, 'DeprecationWarning');
+    assert.ok(RFC3339.test(w.timestamp));
+    assert.strictEqual(w.file, __filename, 'file comes from the warning stack');
+    assert.strictEqual(typeof w.line, 'number');
+    assert.ok(w.line > 0);
+    const idx = res.warnings.indexOf(w);
+    const expIdx = res.warnings.findIndex((x) => x.message === `${marker} experimental`);
+    assert.ok(idx < expIdx, 'newest last');
+    assert.ok(res.node && typeof res.node.kinds === 'object');
+    assert.ok(res.node.kinds.DeprecationWarning >= 1);
+    assert.ok(res.node.kinds.ExperimentalWarning >= 1);
+    assert.strictEqual(res.node.buffer_capacity, 200);
+    assert.deepStrictEqual(Object.keys(res.node.settings).sort(), ['noDeprecation', 'throwDeprecation', 'traceDeprecation']);
+    for (const v of Object.values(res.node.settings)) assert.strictEqual(typeof v, 'boolean');
+  });
+
+  await test('M8 step 3 get_warnings: limit keeps the newest ones, category filters by substring regardless of case, long messages are cut to 2000 characters', async () => {
+    const marker = `m8 limit ${Date.now()}`;
+    for (let i = 0; i < 5; i++) process.emitWarning(`${marker} ${i}`, 'M8LimitCategory');
+    process.emitWarning(`${marker} ${'x'.repeat(5000)}`, 'M8LimitCategory');
+    await new Promise((r) => setTimeout(r, 30));
+
+    const all = await through('get_warnings', { category: 'm8limitcategory' });
+    assert.strictEqual(all.count, 6, 'category is a case-insensitive substring match');
+    assert.ok(all.warnings.every((w) => w.category === 'M8LimitCategory'));
+    assert.strictEqual(all.warnings[all.warnings.length - 1].message.length, 2000, 'a message is cut to 2000 characters');
+    assert.ok(all.total_captured >= 6, 'total_captured counts the whole buffer before the filters');
+
+    const newest = await through('get_warnings', { category: 'M8LimitCategory', limit: 2 });
+    assert.strictEqual(newest.count, 2);
+    assert.ok(newest.warnings[0].message.endsWith(' 4'), 'the newest ones are kept');
+    assert.ok(newest.warnings[1].message.startsWith(`${marker} xxxx`));
+
+    const capped = await through('get_warnings', { limit: 5000 });
+    assert.ok(capped.count <= 200, 'limit clamps to 200');
+
+    const none = await through('get_warnings', { category: 'm8-no-such-category' });
+    assert.deepStrictEqual(none.warnings, []);
+    assert.strictEqual(none.count, 0);
+
+    const schema = registry.allSchemas().find((s) => s.function.name === 'get_warnings');
+    assert.deepStrictEqual(Object.keys(schema.function.parameters.properties).sort(), ['category', 'limit']);
+    assert.deepStrictEqual(schema.function.parameters.required, []);
+  });
+
+  await test('M8 step 3 get_warnings: the buffer is a 200-entry ring and the listener never throws on a malformed warning', async () => {
+    // A malformed warning: no message, no stack. The listener must not throw.
+    const malformed = new Error('');
+    delete malformed.stack;
+    let threw = null;
+    try { process.emitWarning(malformed, 'M8Malformed'); } catch (e) { threw = e; }
+    assert.strictEqual(threw, null, 'emitting a malformed warning did not throw');
+    for (let i = 0; i < 230; i++) process.emitWarning(`m8 ring ${i}`, 'M8Ring');
+    await new Promise((r) => setTimeout(r, 50));
+    const res = await through('get_warnings', { category: 'M8Ring' });
+    assert.ok(res.total_captured <= 200, `the buffer holds at most 200 entries (got ${res.total_captured})`);
+    assert.ok(res.warnings.length <= 200);
+    assert.ok(res.warnings.length > 0 && res.warnings.some((w) => w.message === 'm8 ring 229'), 'the newest are kept');
+    assert.ok(!res.warnings.some((w) => w.message === 'm8 ring 0'), 'the oldest were evicted');
+    const bad = await through('get_warnings', { category: 'M8Malformed' });
+    assert.ok(bad.warnings.length <= 1, 'the malformed warning did not break the listener');
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

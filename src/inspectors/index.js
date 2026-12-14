@@ -37,6 +37,7 @@ require('./endpoint-test');
 require('./pool');
 require('./cpu-profile');
 require('./alloc-profile');
+require('./warnings');
 require('./leak-detector');
 require('./build-info');
 require('./snapshot');
