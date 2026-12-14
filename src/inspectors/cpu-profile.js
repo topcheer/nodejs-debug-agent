@@ -59,6 +59,24 @@ debugTool('start_cpu_profile', 'Start CPU sampling of the main thread in the bac
   async function startCpuProfile({ duration_seconds }) {
     const duration = clampDuration(duration_seconds);
 
+    // One profile at a time, in both directions: an allocation sampling window
+    // (get_alloc_profile) is open, so this call reports it instead of starting.
+    let alloc = null;
+    try { alloc = require('./alloc-profile'); } catch (_) { /* not loaded: no allocation window can be open */ }
+    if (!profiling && alloc && alloc.isSampling && alloc.isSampling()) {
+      return {
+        status: 'already_running',
+        active: true,
+        duration_seconds: duration,
+        started_at: null,
+        message: 'An allocation sampling window (get_alloc_profile) is open; one profile at a time. Call start_cpu_profile once it has ended.',
+        error: null,
+        profile_id: null,
+        sampling_interval_us: DEFAULT_SAMPLING_INTERVAL_US,
+        node: { profile_id: null, sampling_interval_us: DEFAULT_SAMPLING_INTERVAL_US, coverage: coverage() },
+      };
+    }
+
     if (profiling) {
       return {
         status: 'already_running',
