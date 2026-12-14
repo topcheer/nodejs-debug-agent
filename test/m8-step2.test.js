@@ -477,6 +477,174 @@ async function main() {
     }
   });
 
+  // ---------- get_job_history (scheduler.js) ----------
+  const { registerScheduledJob, recordJobExecution, scheduledJobs, jobHistory } = require('../src/inspectors/scheduler');
+
+  await test('M8 step 2 get_job_history: no history returns every common key; a job with runs gets the contract entry, newest first and capped by limit', async () => {
+    const savedJobs = new Map(scheduledJobs);
+    const savedHistory = new Map(jobHistory);
+    scheduledJobs.clear();
+    jobHistory.clear();
+    try {
+      const res = await through('get_job_history');
+      assertKeys(res, commonKeys('get_job_history', ['job_count', 'jobs', 'available', 'message']), 'get_job_history');
+      assert.strictEqual(res.job_count, 0);
+      assert.deepStrictEqual(res.jobs, []);
+      assert.strictEqual(res.available, null, 'no job_name was asked for');
+      assert.ok(typeof res.message === 'string' && /registerScheduledJob/.test(res.message), res.message);
+      assert.strictEqual(typeof res.status, 'string', 'the status key stays');
+
+      registerScheduledJob('m8_job', '*/5 * * * *');
+      recordJobExecution('m8_job', 'success', 120, undefined);
+      recordJobExecution('m8_job', 'failed', 300, 'boom');
+      recordJobExecution('m8_job', 'success', 60, undefined);
+
+      const all = await through('get_job_history');
+      assert.strictEqual(all.job_count, 1);
+      assert.strictEqual(all.message, null);
+      const entry = all.jobs[0];
+      for (const k of ['job_name', 'total_runs', 'successful', 'failed', 'avg_duration_ms', 'last_run', 'last_status', 'last_error', 'history']) {
+        assert.ok(k in entry, `jobs[0] misses ${k}`);
+      }
+      assert.strictEqual(entry.job_name, 'm8_job');
+      assert.strictEqual(entry.total_runs, 3);
+      assert.strictEqual(entry.successful, 2);
+      assert.strictEqual(entry.failed, 1);
+      assert.strictEqual(entry.avg_duration_ms, 160);
+      assert.ok(RFC3339.test(entry.last_run));
+      assert.strictEqual(entry.last_status, 'success');
+      assert.strictEqual(entry.last_error, null);
+      assert.strictEqual(entry.history.length, 3);
+      assert.deepStrictEqual(entry.history.map((h) => h.status), ['success', 'failed', 'success'], 'newest first');
+      for (const h of entry.history) {
+        for (const k of ['started_at', 'duration_ms', 'status', 'error']) assert.ok(k in h, `history entry misses ${k}`);
+        assert.ok(RFC3339.test(h.started_at));
+        assert.ok('time' in h, 'the time key stays per entry');
+      }
+      assert.strictEqual(typeof entry.entry_count, 'number', 'entry_count stays');
+
+      const one = await through('get_job_history', { job_name: 'm8_job', limit: 1 });
+      assert.strictEqual(one.jobs[0].history.length, 1, 'limit caps the history entries');
+      assert.strictEqual(one.jobs[0].history[0].status, 'success');
+      assert.strictEqual(one.entry_count, 3, 'the raw history and entry_count stay for the named job');
+
+      const missing = await through('get_job_history', { job_name: 'm8_no_such_job' });
+      assert.ok(typeof missing.error === 'string' && Array.isArray(missing.registered_jobs), 'error and registered_jobs stay');
+      assert.deepStrictEqual(missing.available, ['m8_job']);
+      assert.strictEqual(missing.job_count, 0);
+      assert.ok(/m8_no_such_job/.test(missing.message), missing.message);
+    } finally {
+      scheduledJobs.clear();
+      jobHistory.clear();
+      for (const [k, v] of savedJobs) scheduledJobs.set(k, v);
+      for (const [k, v] of savedHistory) jobHistory.set(k, v);
+    }
+  });
+
+  // ---------- get_health_detail (health.js) ----------
+  const { registerHealthCheck, healthChecks } = require('../src/inspectors/health');
+
+  await test('M8 step 2 get_health_detail: the sample arguments (unknown check) return every common key; a registered check is run with the contract keys and the old keys kept', async () => {
+    const saved = new Map(healthChecks);
+    healthChecks.clear();
+    try {
+      const res = await through('get_health_detail', { component_name: 'm8-no-such-check' });
+      assertKeys(res, commonKeys('get_health_detail', ['name', 'status', 'latency_ms', 'details', 'available', 'error', 'timestamp']), 'get_health_detail');
+      assert.strictEqual(res.name, 'm8-no-such-check');
+      assert.strictEqual(res.status, null);
+      assert.strictEqual(res.latency_ms, null);
+      assert.strictEqual(res.details, null);
+      assert.deepStrictEqual(res.available, []);
+      assert.strictEqual(typeof res.error, 'string');
+      assert.strictEqual(res.timestamp, null);
+      assert.ok(Array.isArray(res.registered_checks), 'registered_checks stays');
+
+      const missingArg = await through('get_health_detail');
+      assertKeys(missingArg, ['name', 'status', 'latency_ms', 'details', 'available', 'error', 'timestamp'], 'get_health_detail (no argument)');
+      assert.strictEqual(typeof missingArg.error, 'string');
+
+      registerHealthCheck('m8_db', async () => ({ status: 'up', detail: { connections: 3 } }));
+      registerHealthCheck('m8_degraded', async () => ({ status: 'degraded' }));
+      registerHealthCheck('m8_text', async () => ({ status: 'slow-ish' }));
+      registerHealthCheck('m8_down', async () => { throw new Error('refused'); });
+
+      const up = await through('get_health_detail', { component_name: 'm8_db' });
+      assert.strictEqual(up.name, 'm8_db');
+      assert.strictEqual(up.status, 'UP');
+      assert.strictEqual(typeof up.latency_ms, 'number');
+      assert.deepStrictEqual(up.details, { connections: 3 });
+      assert.strictEqual(up.available, null);
+      assert.strictEqual(up.error, null);
+      assert.ok(RFC3339.test(up.timestamp));
+      assert.strictEqual(up.component, 'm8_db', 'component stays');
+      assert.strictEqual(up.response_time_ms, up.latency_ms, 'response_time_ms stays');
+      assert.deepStrictEqual(up.detail, { connections: 3 }, 'detail stays');
+
+      const degraded = await through('get_health_detail', { component_name: 'm8_degraded' });
+      assert.strictEqual(degraded.status, 'DEGRADED');
+      const text = await through('get_health_detail', { component_name: 'm8_text' });
+      assert.strictEqual(text.status, null, 'a status text that is none of UP/DOWN/DEGRADED is not forced into one');
+      assert.strictEqual(text.node && text.node.raw_status, 'slow-ish', 'the text stays under the platform key');
+      const down = await through('get_health_detail', { component_name: 'm8_down' });
+      assert.strictEqual(down.status, 'DOWN');
+      assert.strictEqual(typeof down.error, 'string');
+      assert.strictEqual(down.details, null);
+    } finally {
+      healthChecks.clear();
+      for (const [k, v] of saved) healthChecks.set(k, v);
+    }
+  });
+
+  // ---------- get_config_sources (config.js) ----------
+  const { registerConfig, setConfigSources, configs, configSources } = require('../src/inspectors/config');
+
+  await test('M8 step 2 get_config_sources: nothing registered returns every common key; a config with provenance is reported under configs with the old keys kept', async () => {
+    const savedCfg = new Map(configs);
+    const savedSrc = new Map(configSources);
+    configs.clear();
+    configSources.clear();
+    try {
+      const res = await through('get_config_sources');
+      assertKeys(res, commonKeys('get_config_sources', ['count', 'configs', 'config_name', 'hint', 'message']), 'get_config_sources');
+      assert.strictEqual(res.count, 0);
+      assert.deepStrictEqual(res.configs, {});
+      assert.strictEqual(res.config_name, null);
+      assert.ok(typeof res.message === 'string' && /setConfigSources|registerConfig/.test(res.message), res.message);
+      assert.strictEqual(typeof res.hint, 'string', 'hint stays');
+
+      registerConfig('m8_cfg', { port: 8080, host: 'localhost' });
+      setConfigSources('m8_cfg', { port: 'env', host: 'default' });
+
+      const withCfg = await through('get_config_sources');
+      assert.strictEqual(withCfg.count, 1);
+      assert.deepStrictEqual(withCfg.configs, { m8_cfg: { port: 'env', host: 'default' } });
+      assert.strictEqual(withCfg.message, null);
+      assert.strictEqual(withCfg.registered_source_count, 1, 'registered_source_count stays');
+      assert.deepStrictEqual(withCfg.registered_sources, { m8_cfg: { port: 'env', host: 'default' } }, 'registered_sources stays');
+      assert.ok('inferred_from_env' in withCfg, 'inferred_from_env stays');
+
+      const one = await through('get_config_sources', { config_name: 'm8_cfg' });
+      assert.strictEqual(one.config_name, 'm8_cfg');
+      assert.strictEqual(one.count, 1);
+      assert.deepStrictEqual(one.configs, { m8_cfg: { port: 'env', host: 'default' } });
+      assert.deepStrictEqual(one.sources, { port: 'env', host: 'default' }, 'sources stays');
+      assert.strictEqual(one.hint, null);
+      assert.strictEqual(one.message, null);
+
+      const missing = await through('get_config_sources', { config_name: 'm8_no_such_cfg' });
+      assert.strictEqual(typeof missing.status, 'string', 'status stays');
+      assert.strictEqual(missing.count, 0);
+      assert.deepStrictEqual(missing.configs, {});
+      assert.ok(typeof missing.message === 'string' && /setConfigSources|registerConfig/.test(missing.message), missing.message);
+      assert.ok(Array.isArray(missing.registered_configs), 'registered_configs stays');
+    } finally {
+      configs.clear();
+      configSources.clear();
+      for (const [k, v] of savedCfg) configs.set(k, v);
+      for (const [k, v] of savedSrc) configSources.set(k, v);
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

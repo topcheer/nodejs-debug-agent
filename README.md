@@ -392,7 +392,7 @@ connections".
 | Tool | Description |
 |------|-------------|
 | `get_config_snapshot` | All registered config values (sensitive keys masked) |
-| `get_config_sources` | Config source hierarchy (env, file, defaults) with effective values |
+| `get_config_sources` | Where every key of every registered configuration comes from (`config_name`): `configs` as name -> key -> `env` / `file` / `default` / `override`, `count`, plus the env inference for configs without registered provenance |
 | `get_env_vars` | Get process.env environment variables with optional prefix filter. Sensitive keys and secret value patterns are automatically masked as `"[REDACTED]"`. |
 
 ### Feature Flags Inspector
@@ -460,14 +460,14 @@ connections".
 | Tool | Description |
 |------|-------------|
 | `get_health_status` | Run all registered health checks and return aggregate status (UP/DOWN per component). Reports overall status and individual component health. |
-| `get_health_detail` | Run a specific health check by component name and return detailed status information. |
+| `get_health_detail` | Run one registered health check by name: `status` (`UP` / `DOWN` / `DEGRADED`; other status text stays under `node.raw_status`), `latency_ms`, `details`, `timestamp`; `available` lists the registered checks when the name is not one of them |
 | `register_health_check` | Register a custom health check at runtime. The check function should return { status: "up"\|"down", detail?: any }. NOTE: This tool registers a health check identified by its name; call get_health_status to execute it *(mutating, off by default: it adds a check that every later get_health_status runs)* |
 
 ### Scheduler Inspector
 | Tool | Description |
 |------|-------------|
 | `get_scheduled_jobs` | List registered cron/scheduled jobs from node-cron, node-schedule, or custom timers. Shows schedule, run count, last/next run, and status. |
-| `get_job_history` | Get recent execution history for a scheduled job. Shows last N runs with timestamp, status, duration, and errors. |
+| `get_job_history` | Recent runs of scheduled jobs (`job_name`, `limit` 1-500 default 50): runs, successes, failures, average duration, last run and status, newest history entries (`started_at`, `duration_ms`, `status`, `error`); `available` lists the registered jobs when the name is not one of them |
 
 ### Security Inspector
 | Tool | Description |

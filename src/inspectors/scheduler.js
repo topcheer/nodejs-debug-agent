@@ -88,33 +88,87 @@ debugTool('get_scheduled_jobs', 'List registered cron/scheduled jobs from node-c
 );
 
 // ── get_job_history ───────────────────────────────────────────────
-debugTool('get_job_history', 'Get recent execution history for a scheduled job. Shows last N runs with timestamp, status, duration, and errors.', {
-  job_name: { type: 'string', description: 'Name of the scheduled job. If omitted, returns history for all jobs.', required: false },
+// Status texts are kept as recorded, folded to the contract's three where they are
+// a common spelling of them (success | failed | running).
+function normalizeRunStatus(status) {
+  const s = String(status || '').toLowerCase();
+  if (s === 'success' || s === 'ok' || s === 'completed') return 'success';
+  if (s === 'failed' || s === 'fail' || s === 'error') return 'failed';
+  if (s === 'running' || s === 'started' || s === 'start') return 'running';
+  return status === undefined || status === null ? null : String(status);
+}
+
+function summarizeJobHistory(name, history, limit) {
+  const newestFirst = [...history].reverse();
+  const shown = newestFirst.slice(0, limit);
+  const durations = history.filter((h) => typeof h.duration_ms === 'number').map((h) => h.duration_ms);
+  const last = history.length > 0 ? history[history.length - 1] : null;
+  return {
+    job_name: name,
+    total_runs: history.length,
+    successful: history.filter((h) => normalizeRunStatus(h.status) === 'success').length,
+    failed: history.filter((h) => normalizeRunStatus(h.status) === 'failed').length,
+    avg_duration_ms: durations.length > 0 ? +(durations.reduce((a, b) => a + b, 0) / durations.length).toFixed(2) : null,
+    last_run: last ? last.time : null,
+    last_status: last ? normalizeRunStatus(last.status) : null,
+    last_error: last && last.error ? String(last.error) : null,
+    entry_count: history.length,
+    history: shown.map((h) => ({
+      started_at: h.time,
+      duration_ms: typeof h.duration_ms === 'number' ? h.duration_ms : null,
+      status: normalizeRunStatus(h.status),
+      error: h.error ? String(h.error) : null,
+      time: h.time,
+    })),
+  };
+}
+
+debugTool('get_job_history', 'Recent runs of scheduled jobs: runs, successes, failures, average duration, last run and the newest history entries (newest first, at most limit)', {
+  job_name: { type: 'string', description: 'Only this job. If omitted, every job with recorded history.', required: false },
+  limit: { type: 'integer', description: 'History entries per job, newest first (1 to 500, default 50).', required: false },
 })(
-  async function getJobHistory({ job_name }) {
+  async function getJobHistory({ job_name, limit }) {
+    const asked = Number(limit);
+    const cap = Number.isFinite(asked) && asked > 0 ? Math.min(Math.floor(asked), 500) : 50;
+    const registered = [...scheduledJobs.keys()];
+
     if (job_name) {
       const history = jobHistory.get(job_name);
       if (!history) {
-        return { error: `Job "${job_name}" not found`, registered_jobs: [...scheduledJobs.keys()] };
+        const message = `Job "${job_name}" is not registered (registered: ${registered.length ? registered.join(', ') : 'none'}). Call registerScheduledJob(name, schedule, job) and recordJobExecution(name, status, durationMs, error) to record runs.`;
+        return {
+          error: `Job "${job_name}" not found`,
+          registered_jobs: registered,
+          job_count: 0,
+          jobs: [],
+          available: registered,
+          message,
+        };
       }
+      const entry = summarizeJobHistory(job_name, history, cap);
       return {
         job_name,
         entry_count: history.length,
         history,
+        job_count: 1,
+        jobs: [entry],
+        available: null,
+        message: null,
       };
     }
 
     // All jobs
-    const all = [];
+    const jobs = [];
     for (const [name, history] of jobHistory) {
-      all.push({ job_name: name, entry_count: history.length, history });
+      jobs.push(summarizeJobHistory(name, history, cap));
     }
 
-    if (all.length === 0) {
-      return { status: 'No job execution history recorded yet.' };
+    if (jobs.length === 0) {
+      const message = 'No job execution history recorded yet. Call registerScheduledJob(name, schedule, job) and recordJobExecution(name, status, durationMs, error) to record runs.';
+      return { status: 'No job execution history recorded yet.', job_count: 0, jobs: [], available: null, message };
     }
 
-    return { job_count: all.length, jobs: all };
+    return { job_count: jobs.length, jobs, available: null, message: null };
   }
 );
 

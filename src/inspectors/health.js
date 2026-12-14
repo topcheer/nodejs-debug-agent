@@ -111,16 +111,38 @@ debugTool('get_health_detail', 'Run a specific health check by component name an
   component_name: { type: 'string', description: 'Name of the registered health check component to run' },
 })(
   async function getHealthDetail({ component_name }, signal) {
+    const registered = healthChecks.size > 0 ? [...healthChecks.keys()] : [];
     if (!component_name) {
-      return { error: 'component_name is required. Registered checks: ' + (healthChecks.size > 0 ? [...healthChecks.keys()].join(', ') : 'none') };
+      return {
+        error: 'component_name is required. Registered checks: ' + (registered.length > 0 ? registered.join(', ') : 'none'),
+        name: null,
+        status: null,
+        latency_ms: null,
+        details: null,
+        available: registered,
+        timestamp: null,
+      };
     }
 
     const checkFn = healthChecks.get(component_name);
     if (!checkFn) {
       return {
         error: `Health check "${component_name}" not found`,
-        registered_checks: healthChecks.size > 0 ? [...healthChecks.keys()] : [],
+        registered_checks: registered,
+        name: component_name,
+        status: null,
+        latency_ms: null,
+        details: null,
+        available: registered,
+        timestamp: null,
       };
+    }
+
+    // The contract's three statuses; any other text is kept under node.raw_status.
+    function contractStatus(text) {
+      const s = String(text || '').toUpperCase();
+      if (s === 'UP' || s === 'DOWN' || s === 'DEGRADED') return s;
+      return null;
     }
 
     const start = Date.now();
@@ -128,19 +150,38 @@ debugTool('get_health_detail', 'Run a specific health check by component name an
       const result = await runCheckWithTimeout(checkFn, _sources.checkTimeoutMs, signal);
       const elapsed = Date.now() - start;
       const isUp = result?.status === 'up' || result?.status === 'UP';
+      const returned = result && typeof result === 'object' && !Array.isArray(result) ? result.status : undefined;
+      let status = contractStatus(returned);
+      if (status === null) {
+        if (isUp) status = 'UP';
+        else if (returned === undefined || returned === null) status = 'DOWN'; // no status text: the check did not say up
+      }
+      const details = result && typeof result === 'object' && 'detail' in result ? result.detail : result;
+      const extra = status === null ? { node: { raw_status: String(returned) } } : {};
 
       return {
         component: component_name,
-        status: isUp ? 'UP' : 'DOWN',
+        name: component_name,
+        status,
         response_time_ms: elapsed,
+        latency_ms: elapsed,
         detail: result?.detail || result,
+        details: details === undefined ? null : details,
+        available: null,
+        error: null,
         timestamp: new Date().toISOString(),
+        ...extra,
       };
     } catch (e) {
       return {
         component: component_name,
+        name: component_name,
         status: 'DOWN',
         response_time_ms: Date.now() - start,
+        latency_ms: Date.now() - start,
+        detail: null,
+        details: null,
+        available: null,
         error: e.message,
         timestamp: new Date().toISOString(),
       };

@@ -137,17 +137,25 @@ debugTool('get_config_sources', 'Get config provenance: which config values came
     if (config_name) {
       const sources = configSources.get(config_name);
       if (!sources) {
+        const message = 'No source provenance registered for this config. Call setConfigSources(name, sources) or pass sources to registerConfig() to track provenance.';
         return {
           config_name,
           status: 'No source provenance registered for this config',
           registered_configs: [...configSources.keys()],
-          hint: 'Call setConfigSources(name, sources) or pass sources to registerConfig() to track provenance.',
+          hint: message,
+          count: 0,
+          configs: {},
+          message,
         };
       }
 
       return {
         config_name,
         sources,
+        count: 1,
+        configs: { [config_name]: sources },
+        hint: null,
+        message: null,
       };
     }
 
@@ -181,6 +189,12 @@ debugTool('get_config_sources', 'Get config provenance: which config values came
       registered_sources: all,
       inferred_from_env: envInferred,
       hint: 'Sources can be: "env" (environment variable), "file" (config file), "default" (hardcoded default), or "override" (runtime override).',
+      count: configSources.size,
+      configs: all,
+      config_name: null,
+      message: configSources.size === 0
+        ? 'No source provenance registered. Call setConfigSources(name, sources) or pass sources to registerConfig() to track provenance.'
+        : null,
     };
   }
 );
