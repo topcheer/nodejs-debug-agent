@@ -858,6 +858,32 @@ async function main() {
     }
   });
 
+  // ==================== Follow-up (leader's ruling 2): get_worker_threads on Node 26 ====================
+
+  await test('M8 step 2 follow-up get_worker_threads: a real worker_threads Worker is listed although it is not in the active handles', async () => {
+    const { Worker } = require('worker_threads');
+    const worker = new Worker('setInterval(() => {}, 1000);', { eval: true });
+    try {
+      const inHandles = (process._getActiveHandles ? process._getActiveHandles() : [])
+        .some((h) => h && h.constructor && h.constructor.name === 'Worker');
+      let res;
+      for (let i = 0; i < 100; i++) {
+        res = await through('get_worker_threads');
+        if (res.active_workers >= 1) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.strictEqual(typeof res.active_workers, 'number');
+      assert.ok(res.active_workers >= 1, `the live Worker was not listed (in active handles: ${inHandles})`);
+      const listed = res.worker_threads.find((w) => w.thread_id === worker.threadId);
+      assert.ok(listed, `thread ${worker.threadId} missing from worker_threads`);
+      assert.strictEqual(listed.type, 'Worker');
+      assert.ok('resource_limits' in listed);
+      assert.ok(Array.isArray(res.message_ports), 'the message port scan stays');
+    } finally {
+      await worker.terminate();
+    }
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

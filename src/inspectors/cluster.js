@@ -69,9 +69,13 @@ debugTool('get_worker_threads', 'List Node.js worker_threads status: active work
 
     // If we're in the main thread, try to discover active workers
     // Node.js doesn't have a global registry of worker_threads, so we scan active handles
+    // (older Node lists Worker instances there) and add the Workers recorded through the
+    // worker_threads diagnostics channel (liveWorkers below): current Node no longer
+    // lists Worker instances among the active handles.
     const handles = process._getActiveHandles ? process._getActiveHandles() : [];
     const messagePorts = [];
     const workerInstances = [];
+    const seenThreadIds = new Set();
 
     for (const handle of handles) {
       const typeName = handle.constructor?.name || '';
@@ -87,6 +91,8 @@ debugTool('get_worker_threads', 'List Node.js worker_threads status: active work
 
       // Worker instances
       if (typeName === 'Worker' || (handle.constructor && handle.constructor.name === 'Worker')) {
+        if (seenThreadIds.has(handle.threadId)) continue;
+        seenThreadIds.add(handle.threadId);
         workerInstances.push({
           type: 'Worker',
           thread_id: handle.threadId,
@@ -94,6 +100,17 @@ debugTool('get_worker_threads', 'List Node.js worker_threads status: active work
         });
       }
     }
+
+    for (const worker of liveWorkers) {
+      if (seenThreadIds.has(worker.threadId)) continue;
+      seenThreadIds.add(worker.threadId);
+      workerInstances.push({
+        type: 'Worker',
+        thread_id: worker.threadId,
+        resource_limits: worker.resourceLimits || null,
+      });
+    }
+    workerInstances.sort((a, b) => a.thread_id - b.thread_id);
 
     // Also check active requests for any pending worker operations
     const requests = process._getActiveRequests ? process._getActiveRequests() : [];
