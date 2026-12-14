@@ -681,7 +681,7 @@ async function main() {
   });
 
   // ---------- get_log_buffer (logging.js) ----------
-  await test('M8 step 2 get_log_buffer: filters as applied, RFC 3339 timestamps, source and exception per entry, limit default 50', async () => {
+  await test('M8 step 2 get_log_buffer: filters as applied, RFC 3339 timestamps, source and exception per entry, limit default 20', async () => {
     console.warn('m8 log marker warn');
     console.error('m8 log marker error');
     try { throw new Error('m8 boom'); } catch (e) { console.error('m8 log marker with exception', e); }
@@ -722,7 +722,8 @@ async function main() {
     const capped = await through('get_log_buffer', { limit: 5000, contains: 'm8 log marker' });
     assert.strictEqual(capped.filters.limit, 200, 'limit clamps to 200');
     const def = await through('get_log_buffer', { contains: 'm8 log marker' });
-    assert.strictEqual(def.filters.limit, 50, 'the default limit is 50');
+    assert.strictEqual(def.filters.limit, 20, 'the default limit is 20 (contract correction: 20 keeps a typical answer inside the M6 budget)');
+    assert.ok(def.returned <= 20, 'the default answer holds at most 20 entries');
   });
 
   // ==================== Step 3: CPU profile family rework ====================

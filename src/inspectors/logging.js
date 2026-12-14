@@ -125,7 +125,7 @@ function safeCall(obj, method) {
 
 // get_log_buffer — return recent log entries from the ring buffer (M8 contract)
 debugTool('get_log_buffer', 'Recent log entries from the built-in ring buffer (console.log/warn/error capture), newest first, filtered by level, source, text and age', {
-  limit: { type: 'integer', description: 'Entries to return, newest first (1 to 200, default 50).', required: false },
+  limit: { type: 'integer', description: 'Entries to return, newest first (1 to 200, default 20).', required: false },
   level: { type: 'string', description: 'The lowest level to return: debug, info, warn, error, fatal.', required: false },
   source: { type: 'string', description: 'Only this logger (its name). Console capture has no logger name.', required: false },
   contains: { type: 'string', description: 'Only entries whose message holds this text (case-insensitive).', required: false },
@@ -133,7 +133,8 @@ debugTool('get_log_buffer', 'Recent log entries from the built-in ring buffer (c
 })(
   async function getLogBuffer({ limit, level, source, contains, since_seconds }) {
     const asked = Number(limit);
-    const cap = Number.isFinite(asked) && asked > 0 ? Math.min(Math.floor(asked), 200) : 50;
+    // Default 20 (contract, corrected 2026-12-14): 20 entries keep a typical answer inside the M6 budget.
+    const cap = Number.isFinite(asked) && asked > 0 ? Math.min(Math.floor(asked), 200) : 20;
     const lowest = typeof level === 'string' && level ? level.toLowerCase() : null;
     const lowestRank = LOG_LEVELS.indexOf(lowest);
     const text = typeof contains === 'string' && contains ? contains.toLowerCase() : null;

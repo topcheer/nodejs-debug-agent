@@ -262,7 +262,7 @@ app.use((req, res, next) => {
 ### Logging Inspector
 | Tool | Description |
 |------|-------------|
-| `get_log_buffer` | Recent log entries from the built-in ring buffer (console capture), newest first; filters `limit` (1-200, default 50), `level` (lowest level returned), `source`, `contains`, `since_seconds` echoed under `filters`; entries carry RFC 3339 `timestamp`, `level`, `source`, `message`, `exception` |
+| `get_log_buffer` | Recent log entries from the built-in ring buffer (console capture), newest first; filters `limit` (1-200, default 20), `level` (lowest level returned), `source`, `contains`, `since_seconds` echoed under `filters`; entries carry RFC 3339 `timestamp`, `level`, `source`, `message`, `exception` |
 | `get_log_level` | Current log level for registered loggers (winston, pino, bunyan) |
 | `set_log_level` | Dynamically change the log level of a registered logger *(mutating, off by default)* |
 | `get_log_transports` | List configured transports/handlers for registered loggers |
