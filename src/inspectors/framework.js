@@ -3,24 +3,49 @@
 const { debugTool } = require('../tool-registry');
 const { REDACTED, isSensitiveKey, redactString } = require('../redactor');
 
-// get_routes — introspect Express routes
-debugTool('get_routes', 'List all registered Express routes with methods and paths', {})(
-  async function getRoutes() {
+// get_routes — introspect Express routes (M8 contract: one list across frameworks; Node lists Express here,
+// Fastify routes are get_fastify_routes)
+debugTool('get_routes', 'Registered Express routes with their methods and handler paths', {
+  framework: { type: 'string', description: 'Only this framework (express). Omitted or express: the Express routes; any other name answers with a message.', required: false },
+})(
+  async function getRoutes({ framework }) {
+    if (framework && framework !== 'express') {
+      return {
+        framework: null,
+        route_count: 0,
+        routes: [],
+        message: `Only Express routes are listed by get_routes; ${framework} routes are not collected here (Fastify: get_fastify_routes). Register the Express app with registerExpressApp(name, app) to have its routes listed.`,
+      };
+    }
+
     const express = safeRequire('express');
-    if (!express) return { error: 'Express is not installed' };
+    if (!express) {
+      return {
+        error: 'Express is not installed',
+        framework: null,
+        route_count: 0,
+        routes: [],
+        message: 'Express is not installed in this process, so no Express route exists to list.',
+      };
+    }
 
     const routes = [];
-    // Walk loaded modules to find Express apps
-    for (const [name, mod] of Object.entries(require.cache)) {
-      if (mod.exports && typeof mod.exports === 'function' && mod.exports._router) {
-        // It's likely an Express app
-        walkRouter(mod.exports._router, '', routes);
-      }
-      if (mod.exports && mod.exports.router && mod.exports.router.stack) {
-        walkRouter(mod.exports.router, '', routes);
-      }
+    // The router of an Express app: _router (Express 4, also kept in 5) or router (Express 5).
+    const routerOf = (app) => (app && (app._router || (app.router && app.router.stack ? app.router : null))) || null;
+    // Apps the host registered (registerExpressApp) come first, then the apps found in require.cache.
+    const { expressApps } = require('./express');
+    const registered = new Set(expressApps.values());
+    for (const app of registered) {
+      const router = routerOf(app);
+      if (router) walkRouter(router, '', routes);
     }
-    return { framework: 'express', route_count: routes.length, routes };
+    for (const [, mod] of Object.entries(require.cache)) {
+      const exp = mod.exports;
+      if (!exp || typeof exp !== 'function' || registered.has(exp)) continue;
+      const router = routerOf(exp);
+      if (router) walkRouter(router, '', routes);
+    }
+    return { framework: 'express', route_count: routes.length, routes, message: null };
   }
 );
 
@@ -30,7 +55,7 @@ function walkRouter(router, basePath, routes) {
     if (layer.route) {
       const path = basePath + layer.route.path;
       const methods = Object.keys(layer.route.methods).map(m => m.toUpperCase());
-      routes.push({ path, methods, name: layer.route.path });
+      routes.push({ framework: 'express', path, methods, name: layer.route.path });
     } else if (layer.name === 'router' && layer.handle.stack) {
       let prefix = basePath;
       if (layer.regexp && layer.regexp.source) {

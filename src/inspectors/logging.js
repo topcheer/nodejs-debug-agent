@@ -5,13 +5,17 @@ const { redactValue } = require('../redactor');
 
 // --- In-memory ring buffer for captured logs ---
 const MAX_LOGS = 100;
+const LOG_LEVELS = ['debug', 'info', 'warn', 'error', 'fatal'];
 const logBuffer = [];
 
 function captureLog(level, args) {
   try {
+    const err = args.find((a) => a instanceof Error);
     const entry = {
-      timestamp: Date.now(),
+      timestamp: new Date().toISOString(),
+      timestamp_ms: Date.now(),
       level,
+      source: null, // console capture has no logger name
       message: args.map(a => {
         if (typeof a === 'string') return a;
         try {
@@ -20,6 +24,7 @@ function captureLog(level, args) {
           return String(a);
         }
       }).join(' '),
+      exception: err ? (err.stack || err.message) : null,
     };
     logBuffer.push(entry);
     if (logBuffer.length > MAX_LOGS) logBuffer.shift();
@@ -118,23 +123,42 @@ function safeCall(obj, method) {
   }
 }
 
-// get_log_buffer — return recent log entries from the ring buffer
-debugTool('get_log_buffer', 'Return recent log entries from the built-in ring buffer (last 100 entries captured from console.log/warn/error)', {
-  limit: { type: 'integer', description: 'Max results to return (most recent first)', required: false },
-  level: { type: 'string', description: 'Filter by level: info, warn, error', required: false },
+// get_log_buffer — return recent log entries from the ring buffer (M8 contract)
+debugTool('get_log_buffer', 'Recent log entries from the built-in ring buffer (console.log/warn/error capture), newest first, filtered by level, source, text and age', {
+  limit: { type: 'integer', description: 'Entries to return, newest first (1 to 200, default 50).', required: false },
+  level: { type: 'string', description: 'The lowest level to return: debug, info, warn, error, fatal.', required: false },
+  source: { type: 'string', description: 'Only this logger (its name). Console capture has no logger name.', required: false },
+  contains: { type: 'string', description: 'Only entries whose message holds this text (case-insensitive).', required: false },
+  since_seconds: { type: 'integer', description: 'Only entries newer than this many seconds.', required: false },
 })(
-  async function getLogBuffer({ limit, level }) {
+  async function getLogBuffer({ limit, level, source, contains, since_seconds }) {
+    const asked = Number(limit);
+    const cap = Number.isFinite(asked) && asked > 0 ? Math.min(Math.floor(asked), 200) : 50;
+    const lowest = typeof level === 'string' && level ? level.toLowerCase() : null;
+    const lowestRank = LOG_LEVELS.indexOf(lowest);
+    const text = typeof contains === 'string' && contains ? contains.toLowerCase() : null;
+    const seconds = Number(since_seconds);
+    const cutoff = Number.isFinite(seconds) && seconds >= 0 && since_seconds !== undefined && since_seconds !== null
+      ? Date.now() - seconds * 1000
+      : null;
+
     let entries = [...logBuffer].reverse(); // most recent first
-    if (level) {
-      entries = entries.filter(e => e.level === level);
-    }
-    if (limit) {
-      entries = entries.slice(0, limit);
-    }
+    entries = entries.filter((e) => {
+      if (lowest) {
+        if (lowestRank >= 0 ? LOG_LEVELS.indexOf(e.level) < lowestRank : e.level !== lowest) return false;
+      }
+      if (source && e.source !== source) return false;
+      if (text && !String(e.message).toLowerCase().includes(text)) return false;
+      if (cutoff !== null && !(e.timestamp_ms > cutoff)) return false;
+      return true;
+    });
+    entries = entries.slice(0, cap);
     return {
+      total: logBuffer.length,
       total_captured: logBuffer.length,
       returned: entries.length,
       entries: redactValue(entries),
+      filters: { level: lowest, source: source || null, contains: contains || null, since_seconds: cutoff !== null ? seconds : null, limit: cap },
     };
   }
 );

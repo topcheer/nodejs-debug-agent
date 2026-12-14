@@ -645,6 +645,86 @@ async function main() {
     }
   });
 
+  // ---------- get_routes (framework.js) ----------
+  await test('M8 step 2 get_routes: every route carries its framework, registered Express apps are walked, another framework answers with a message', async () => {
+    const routeLayer = { route: { path: '/m8_route_x', methods: { get: true, post: true } } };
+    const corsHandler = function () {};
+    Object.defineProperty(corsHandler, 'name', { value: 'm8_mw' });
+    const fakeApp = { _router: { stack: [corsHandler ? { handle: corsHandler } : null, routeLayer].filter(Boolean) } };
+    expressApps.set('m8_routes_app', fakeApp);
+    try {
+      const res = await through('get_routes');
+      assertKeys(res, commonKeys('get_routes', ['framework', 'route_count', 'routes', 'message']), 'get_routes');
+      if (res.error) {
+        // Express not installed in this tree: the shape is still complete.
+        assert.strictEqual(res.framework, null);
+        assert.strictEqual(res.route_count, 0);
+        assert.deepStrictEqual(res.routes, []);
+        assert.ok(typeof res.message === 'string');
+      } else {
+        assert.strictEqual(res.framework, 'express');
+        assert.strictEqual(res.route_count, res.routes.length);
+        assert.strictEqual(res.message, null);
+        const mine = res.routes.find((r) => r.path === '/m8_route_x');
+        assert.ok(mine, 'the registered Express app was not walked');
+        assert.strictEqual(mine.framework, 'express');
+        assert.deepStrictEqual(mine.methods.sort(), ['GET', 'POST']);
+        assert.strictEqual(typeof mine.name, 'string');
+      }
+      const other = await through('get_routes', { framework: 'fastify' });
+      assertKeys(other, ['framework', 'route_count', 'routes', 'message'], 'get_routes (fastify)');
+      assert.strictEqual(other.route_count, 0);
+      assert.ok(/fastify/.test(other.message), other.message);
+    } finally {
+      expressApps.delete('m8_routes_app');
+    }
+  });
+
+  // ---------- get_log_buffer (logging.js) ----------
+  await test('M8 step 2 get_log_buffer: filters as applied, RFC 3339 timestamps, source and exception per entry, limit default 50', async () => {
+    console.warn('m8 log marker warn');
+    console.error('m8 log marker error');
+    try { throw new Error('m8 boom'); } catch (e) { console.error('m8 log marker with exception', e); }
+    await new Promise((r) => setTimeout(r, 20));
+
+    const res = await through('get_log_buffer', { contains: 'm8 log marker', limit: 10 });
+    assertKeys(res, commonKeys('get_log_buffer', ['total', 'returned', 'entries', 'filters']), 'get_log_buffer');
+    assert.strictEqual(typeof res.total, 'number');
+    assert.ok(res.total >= 3);
+    assert.strictEqual(res.total_captured, res.total, 'total_captured stays');
+    assert.ok(res.returned >= 3 && res.returned <= 10);
+    assert.deepStrictEqual(res.filters, { level: null, source: null, contains: 'm8 log marker', since_seconds: null, limit: 10 });
+    for (const e of res.entries) {
+      for (const k of ['timestamp', 'level', 'source', 'message', 'exception']) assert.ok(k in e, `entry misses ${k}`);
+      assert.ok(RFC3339.test(e.timestamp), `timestamp not RFC 3339: ${e.timestamp}`);
+      assert.strictEqual(e.source, null);
+      assert.ok(typeof e.timestamp_ms === 'number', 'the epoch stays available');
+    }
+    const withExc = res.entries.find((e) => e.message.includes('with exception'));
+    assert.ok(withExc && typeof withExc.exception === 'string' && /m8 boom/.test(withExc.exception), 'the Error argument becomes exception');
+
+    const warnOnly = await through('get_log_buffer', { contains: 'm8 log marker', level: 'warn', limit: 10 });
+    assert.ok(warnOnly.entries.every((e) => e.level === 'warn' || e.level === 'error' || e.level === 'fatal'), 'level is the lowest level returned');
+    assert.ok(warnOnly.entries.some((e) => e.level === 'warn'));
+
+    const none = await through('get_log_buffer', { contains: 'm8-log-marker-not-present' });
+    assert.strictEqual(none.returned, 0);
+    assert.deepStrictEqual(none.entries, []);
+
+    const recent = await through('get_log_buffer', { contains: 'm8 log marker', since_seconds: 60, limit: 10 });
+    assert.ok(recent.returned >= 3);
+    const stale = await through('get_log_buffer', { contains: 'm8 log marker', since_seconds: 0, limit: 10 });
+    assert.strictEqual(stale.returned, 0, 'nothing is newer than 0 seconds');
+
+    const bySource = await through('get_log_buffer', { source: 'm8_no_such_logger' });
+    assert.strictEqual(bySource.returned, 0, 'a source filter only keeps entries of that logger');
+
+    const capped = await through('get_log_buffer', { limit: 5000, contains: 'm8 log marker' });
+    assert.strictEqual(capped.filters.limit, 200, 'limit clamps to 200');
+    const def = await through('get_log_buffer', { contains: 'm8 log marker' });
+    assert.strictEqual(def.filters.limit, 50, 'the default limit is 50');
+  });
+
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

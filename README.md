@@ -179,7 +179,7 @@ http://localhost:3000/agent
 ### Framework Inspector
 | Tool | Description |
 |------|-------------|
-| `get_routes` | List Express/Fastify routes |
+| `get_routes` | Registered Express routes (`framework`: express; another name answers with a message), from apps registered with `registerExpressApp` and apps found in require.cache: per route `framework`, `path`, `methods`, `name`; Fastify routes are `get_fastify_routes` |
 | `get_middleware` | List middleware stack |
 | `get_installed_packages` | List installed npm packages from package.json |
 | `get_environment_variables` | List environment variables (potential secrets masked) |
@@ -260,7 +260,7 @@ app.use((req, res, next) => {
 ### Logging Inspector
 | Tool | Description |
 |------|-------------|
-| `get_log_buffer` | Recent log entries from the built-in ring buffer (console capture) |
+| `get_log_buffer` | Recent log entries from the built-in ring buffer (console capture), newest first; filters `limit` (1-200, default 50), `level` (lowest level returned), `source`, `contains`, `since_seconds` echoed under `filters`; entries carry RFC 3339 `timestamp`, `level`, `source`, `message`, `exception` |
 | `get_log_level` | Current log level for registered loggers (winston, pino, bunyan) |
 | `set_log_level` | Dynamically change the log level of a registered logger *(mutating, off by default)* |
 | `get_log_transports` | List configured transports/handlers for registered loggers |
