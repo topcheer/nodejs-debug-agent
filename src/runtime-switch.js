@@ -47,6 +47,7 @@ const state = {
   lastContent: '', // last content applied from the file
   warned: '', // kind of the last warning, logged once until a valid change
   timer: null,
+  polling: false, // a poll read is in flight; the next tick does not stack another
 };
 
 function log(message) {
@@ -109,14 +110,30 @@ function setEnabled(enabled) {
 /**
  * Applies the file only when its content changed since the last application,
  * so a programmatic setEnabled is not overwritten every second.
+ *
+ * M8: the read runs on the thread pool (fs.promises), not readFileSync on the
+ * event loop once a second. The one-shot read at mount time stays synchronous
+ * so the first gate state is decided before anything is served. A poll that is
+ * still waiting for a slow file system (NFS, SMB) is not stacked by the next
+ * tick. Returns a Promise that settles once the read was applied or skipped.
  */
 function pollSwitchFile() {
-  if (!state.file) return;
-  const content = readSwitchFile(state.file);
-  if (content === null) {
-    warnOncePer('read', `switch file ${state.file} cannot be read; the last state is kept`);
-    return;
-  }
+  if (!state.file || state.polling) return Promise.resolve();
+  state.polling = true;
+  return fs.promises.readFile(state.file, 'utf8').then(
+    (raw) => {
+      state.polling = false;
+      applySwitchContent(String(raw).trim());
+    },
+    () => {
+      state.polling = false;
+      warnOncePer('read', `switch file ${state.file} cannot be read; the last state is kept`);
+    },
+  );
+}
+
+/** Applies a (non-null) file content: unchanged content is ignored, bad content warned once. */
+function applySwitchContent(content) {
   if (content === state.lastContent) return;
   const enabled = parseSwitchContent(content);
   if (enabled === null) {
@@ -179,6 +196,7 @@ function resetForTest(toggleable, open = true) {
   state.file = '';
   state.lastContent = '';
   state.warned = '';
+  state.polling = false;
   state.toggleable = !!toggleable;
   state.open = open !== false;
 }

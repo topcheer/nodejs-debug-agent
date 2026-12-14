@@ -840,31 +840,31 @@ async function main() {
 
             // A changed file opens it again.
             write('on');
-            runtimeSwitch.pollSwitchFile();
+            await runtimeSwitch.pollSwitchFile();
             assert.strictEqual(isEnabled(), true, 'switch file "on" did not open the gate');
             await expectStatus(srv, health, 200);
 
             // A programmatic change sticks while the file content stays the same.
             setEnabled(false);
-            runtimeSwitch.pollSwitchFile();
+            await runtimeSwitch.pollSwitchFile();
             assert.strictEqual(isEnabled(), false, 'an unchanged switch file overrode setEnabled(false)');
             await expectStatus(srv, health, 404);
 
             // Empty and unparsable files keep the last state (and its content).
             for (const content of ['', 'maybe', '  ', 'enabled maybe']) {
               write(content);
-              runtimeSwitch.pollSwitchFile();
+              await runtimeSwitch.pollSwitchFile();
               assert.strictEqual(isEnabled(), false, `switch file ${JSON.stringify(content)} (state was closed) opened the gate`);
             }
             // A removed file keeps the last state.
             fs.rmSync(tmp.file);
-            runtimeSwitch.pollSwitchFile();
+            await runtimeSwitch.pollSwitchFile();
             assert.strictEqual(isEnabled(), false, 'a removed switch file opened the gate');
 
             // Every spelling is accepted, trimmed and case-insensitive.
             for (const [content, want] of [['  TRUE \n', true], ['No', false], ['1', true], ['0', false], ['Disabled', false], ['YES', true]]) {
               write(content);
-              runtimeSwitch.pollSwitchFile();
+              await runtimeSwitch.pollSwitchFile();
               assert.strictEqual(isEnabled(), want, `switch file ${JSON.stringify(content)}: isEnabled = ${isEnabled()}, want ${want}`);
             }
             await expectStatus(srv, health, 200);
