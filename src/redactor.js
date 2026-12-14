@@ -59,7 +59,12 @@ const COMPACT_ROOTS = [
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 const PEM_PRIVATE_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g;
 const HEADER_SECRET_RE = /(\b(?:Authorization|Set-Cookie|Cookie|X-API-Key)\s*:\s*)([^\r\n]+)/gi;
-const URL_USERINFO_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
+// Anchored on the literal '://' through a lookbehind (M8 rule R): a leading
+// greedy scheme class re-scanned the tail from every position of a long string
+// without userinfo (quadratic: 1.5 s at 50,000 characters). The match now starts
+// after '://', so the replacement carries no scheme group. Same matches as
+// /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s:@]*:[^/\s@]+@/ on every input.
+const URL_USERINFO_RE = /(?<=[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s:@]*):([^/\s@]+)@/g;
 const CONN_STR_SECRET_RE = /(\b(?:Password|Pwd|AccountKey|SharedAccessKey)\s*=\s*)(?:"[^"]*"|'[^']*'|[^;\s\r\n]+)/gi;
 const QUERY_PARAM_RE = /([?&])([^=&#\s]+)=([^&#\s]*)/g;
 const BEARER_RE = /\b(Bearer)\s+([A-Za-z0-9._~+/=-]{6,})/gi;
@@ -159,7 +164,7 @@ function redactString(value, seen, depth = 0) {
   s = s.replace(PEM_PRIVATE_KEY_RE, REDACTED);
   s = s.replace(PEM_PRIVATE_HEADER_RE, REDACTED);
   s = s.replace(HEADER_SECRET_RE, `$1${REDACTED}`);
-  s = s.replace(URL_USERINFO_RE, `$1${REDACTED}@`);
+  s = s.replace(URL_USERINFO_RE, `${REDACTED}@`);
   s = s.replace(CONN_STR_SECRET_RE, `$1${REDACTED}`);
   s = s.replace(QUERY_PARAM_RE, (match, sep, rawKey, rawVal) => {
     if (rawVal && isSensitiveKey(decodeSafe(rawKey))) {
