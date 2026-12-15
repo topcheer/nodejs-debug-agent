@@ -468,24 +468,32 @@ async function main() {
   });
 
   await test('a hanging lookup gives up after lookupTimeoutMs with a timeout error (5 s by default)', async () => {
+    // A controllable clock: resolution_time_ms must equal the timeout, not whatever the
+    // machine's scheduler happened to measure (the real-time assertion was flaky in CI).
+    const clock = { t: 1000 };
     const restore = withSources({
       resolvConfPath: null,
       lookupTimeoutMs: 50,
       lookup: () => new Promise(() => {}), // never settles
       getServers: () => [],
+      now: () => { clock.t += 50; return clock.t; }, // two readings, 50 ms apart
     });
     try {
       assert.strictEqual(sources.lookupTimeoutMs, 50);
+      const realStart = Date.now();
       const res = await getDnsInfo({ hostname: 'blackhole.example' });
+      const realElapsed = Date.now() - realStart;
+      assert.ok(realElapsed < 2000, `the hanging lookup was not abandoned (took ${realElapsed} ms)`);
       assert.strictEqual(res.error, 'DNS lookup of blackhole.example timed out after 50 ms');
       assert.strictEqual(res.resolved_ips, null);
-      assert.ok(res.resolution_time_ms >= 50, `resolution_time_ms = ${res.resolution_time_ms}`);
+      assert.strictEqual(res.resolution_time_ms, 50, `resolution_time_ms = ${res.resolution_time_ms} (the injected clock: two readings 50 ms apart)`);
       // 50 ms is far below the 500 ms "slow resolution" threshold.
       assert.deepStrictEqual(res.warnings, []);
     } finally {
       restore();
     }
     assert.strictEqual(sources.lookupTimeoutMs, 5000, 'default lookup timeout must stay 5 s');
+    assert.strictEqual(typeof sources.now(), 'number', 'the real clock is restored');
   });
 
   await test('without a resolv.conf path (Windows) resolver fields are null and a note says so', async () => {

@@ -45,6 +45,8 @@ const sources = {
   readFile: (p) => fs.readFileSync(p, 'utf8'),
   lookup: (hostname, options) => dns.promises.lookup(hostname, options),
   lookupTimeoutMs: 5000,
+  // The clock resolution_time_ms is measured with (tests inject a controllable one).
+  now: () => performance.now(),
   getServers: () => dns.getServers(),
   getDefaultResultOrder: () => dns.getDefaultResultOrder(),
 };
@@ -333,7 +335,7 @@ async function getDnsInfo(options = {}) {
 
   let resolvedIps = null;
   let error = null;
-  const started = performance.now();
+  const started = sources.now();
   try {
     const records = await withTimeout(
       sources.lookup(hostname, { all: true }),
@@ -346,7 +348,7 @@ async function getDnsInfo(options = {}) {
   } catch (e) {
     error = e && e.message ? e.message : String(e);
   }
-  const elapsed = performance.now() - started;
+  const elapsed = sources.now() - started;
 
   // Runtime resolver configuration exposed by Node.
   let runtimeServers = null;
@@ -374,8 +376,10 @@ async function getDnsInfo(options = {}) {
   notes.push('dns.lookup() resolves through getaddrinfo (OS resolver: /etc/hosts and nsswitch apply); only a lookup was performed, no connection was made');
 
   const ndots = conf && conf.options ? conf.options.ndots : undefined;
+  // One rounded duration for the field, the warning and the text, so they never disagree.
+  const resolutionTimeMs = Math.round(elapsed * 100) / 100;
   if (elapsed > 500) {
-    warnings.push(`DNS resolution took ${Math.round(elapsed)} ms - slow name resolution adds latency to every new connection`);
+    warnings.push(`DNS resolution took ${Math.round(resolutionTimeMs)} ms - slow name resolution adds latency to every new connection`);
   }
   if (typeof ndots === 'number' && ndots >= 3 && conf.searchDomains.length >= 2) {
     warnings.push(`ndots=${ndots} with ${conf.searchDomains.length} search domains: every external name may cost several lookups ` +
@@ -385,8 +389,8 @@ async function getDnsInfo(options = {}) {
   return {
     hostname,
     resolved_ips: resolvedIps,
-    resolution_time_ms: Math.round(elapsed * 100) / 100,
-    resolution_time: formatDuration(elapsed),
+    resolution_time_ms: resolutionTimeMs,
+    resolution_time: formatDuration(resolutionTimeMs),
     nameservers: conf ? conf.nameservers : null,
     search_domains: conf ? conf.searchDomains : null,
     resolver_options: conf ? conf.options : null,
