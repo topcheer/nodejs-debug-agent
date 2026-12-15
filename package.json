@@ -4,9 +4,12 @@
   "description": "AI-powered runtime debugging agent for Node.js applications",
   "main": "src/index.js",
   "types": "src/index.d.ts",
+  "files": [
+    "src"
+  ],
   "scripts": {
     "start": "node demo/app.js",
-    "test": "node test/test.js && node test/hardening.test.js && node test/mutating-tools.test.js && node test/resources.test.js && node test/network.test.js && node test/registry-smoke.test.js && node test/metric-history.test.js && node test/quickstart.test.js && node test/redaction.test.js && node test/client-ip.test.js && node test/tool-timeout.test.js && node test/tool-result-format.test.js && node test/chat-page-m7.test.js && node test/m8-step1.test.js && node test/jwt-vectors.test.js && node test/m8-step2.test.js && node test/m8-step3.test.js && node test/public-surface.test.js && sh page-tests/run.sh",
+    "test": "node test/test.js && node test/hardening.test.js && node test/mutating-tools.test.js && node test/resources.test.js && node test/network.test.js && node test/registry-smoke.test.js && node test/metric-history.test.js && node test/quickstart.test.js && node test/redaction.test.js && node test/client-ip.test.js && node test/tool-timeout.test.js && node test/tool-result-format.test.js && node test/chat-page-m7.test.js && node test/m8-step1.test.js && node test/jwt-vectors.test.js && node test/m8-step2.test.js && node test/m8-step3.test.js && node test/public-surface.test.js && node test/package-files.test.js && sh page-tests/run.sh",
     "prepublishOnly": "node -e \"require('./src/index.js')\""
   },
   "license": "MIT",

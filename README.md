@@ -702,7 +702,7 @@ surrogate pair.
 
 ## Run the Demo
 
-The demo uses **Express** + **ioredis** + **better-sqlite3** + **BullMQ**. Start Redis with Docker Compose first:
+The demo lives in this repository (the npm package ships `src` only, so it is not inside an installed `node_modules/@ggaiteam/node-debug-agent`): clone the repository and run the commands below from its root. It uses **Express** + **ioredis** + **better-sqlite3** + **BullMQ**. Start Redis with Docker Compose first:
 
 ### Docker Compose
 
