@@ -505,8 +505,6 @@ debugTool('check_redis', 'Check Redis connection', {})(
 | `LLM_BASE_URL` | `https://open.bigmodel.cn/api/coding/paas/v4` | LLM endpoint |
 | `LLM_API_KEY` | (required) | API key |
 | `LLM_MODEL` | `glm-5.2` | Model name |
-| `LLM_MAX_TOOL_ROUNDS` | `25` | Max tool-calling rounds |
-| `LLM_CONTEXT_WINDOW_TOKENS` | `100000` | Context window size |
 | `DEBUG_AGENT_ENABLED` | `true` | Set `false` to make every `/agent` route answer 404 (read once at start-up: a hard-off that no runtime switch can undo) |
 | `DEBUG_AGENT_RUNTIME_TOGGLE` | `false` | Opt into the runtime switch: `setEnabled()` and the switch file can close and open the agent while the process runs; without it `setEnabled()` is a no-op |
 | `DEBUG_AGENT_ENABLED_FILE` | *(empty = no file)* | Switch file polled once a second (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`, `enabled`/`disabled`); decides the initial state, a missing or unparsable file keeps the last state |
@@ -539,8 +537,14 @@ app.use(createExpressRouter({
   toolTimeoutSeconds: 30,                     // per-tool timeout backstop in seconds
   toolResultMaxChars: 12000,                  // budget for a tool-result string
   allowMutatingTools: false,                  // opt in to tools that change state
+  llm: { maxToolRounds: 25, contextWindowTokens: 100000 }, // programmatic only: no environment variable for these
 }));
 ```
+
+The LLM settings that have no environment variable are the `llm` fields above:
+`maxToolRounds` (default `25`, the tool-calling round limit) and
+`contextWindowTokens` (default `100000`, the window the context compressor
+budgets for), next to `maxTokens` (`4096`) and `timeoutSeconds` (`120`).
 
 ### Troubleshooting is read-only by default
 
