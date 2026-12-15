@@ -79,7 +79,13 @@ jobs:
 
             ### Quick Start
             ```js
-            const { DebugAgent } = require('@ggaiteam/node-debug-agent');
-            const agent = DebugAgent.middleware();
-            app.use('/agent', agent);
+            const express = require('express');
+            const { createExpressRouter } = require('${{ steps.release.outputs.package_name }}');
+
+            const app = express();
+
+            // One line to integrate. The router already carries the /agent prefix - do not mount it under a path.
+            app.use(createExpressRouter());
+
+            app.listen(3000);
             ```
