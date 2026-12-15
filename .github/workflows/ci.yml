@@ -32,8 +32,10 @@ jobs:
             require('./src/inspectors');
             const {registry} = require('./src/tool-registry');
             const count = registry.tools.size;
-            if(count < 20) throw new Error('Expected 20+ tools, got '+count);
-            console.log('OK: '+count+' tools registered');
+            // 115 tools are registered today (README: "115 diagnostic tools"); the floor is 110 so an
+            // inspector that silently stops registering its tools fails the build instead of shipping.
+            if(count < 110) throw new Error('Expected 110+ tools, got '+count);
+            console.log('OK: '+count+' tools registered (floor 110)');
           "
 
       - name: Run tests (smoke + production hardening)
