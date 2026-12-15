@@ -17,6 +17,18 @@ const {
 const { setEnabled, isEnabled } = require('./runtime-switch');
 const { recordRequest, beginRequest } = require('./inspectors/http-tracker');
 const { getHttpClientConfig, getDnsInfo } = require('./inspectors/http-client-config');
+// Inspector registration APIs, declared in index.d.ts and used by the demo (until now only
+// reachable by module path): hosts register their stores, clients and servers through these.
+const { captureError } = require('./inspectors/error-tracking');
+const { registerConfig, setConfigSources } = require('./inspectors/config');
+const { registerFeatureFlag } = require('./inspectors/feature-flags');
+const { registerCache } = require('./inspectors/cache');
+const { registerRedisClient } = require('./inspectors/redis');
+const { registerWSServer, registerIO } = require('./inspectors/websocket');
+const { registerPool } = require('./inspectors/pool');
+const { registerMigrationProvider } = require('./inspectors/migrations');
+const { registerLock } = require('./inspectors/locks');
+const { getBaseUrl, setBaseUrl } = require('./inspectors/endpoint-test');
 
 // Load built-in inspectors
 require('./inspectors');
@@ -74,4 +86,18 @@ module.exports = {
   // and get_dns_info tools.
   getHttpClientConfig,
   getDnsInfo,
+  // Inspector registration APIs (see the requires above): what index.d.ts declares.
+  captureError,
+  registerConfig,
+  setConfigSources,
+  registerFeatureFlag,
+  registerCache,
+  registerRedisClient,
+  registerWSServer,
+  registerIO,
+  registerPool,
+  registerMigrationProvider,
+  registerLock,
+  getBaseUrl,
+  setBaseUrl,
 };

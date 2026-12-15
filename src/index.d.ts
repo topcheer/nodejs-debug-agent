@@ -195,9 +195,6 @@ export function setAllowMutatingTools(allowed: boolean): void;
 export function mutatingToolsAllowed(): boolean;
 /** Whether an HTTP method is read-only: GET, HEAD, OPTIONS (empty = GET). */
 export function isSafeHttpMethod(method: string): boolean;
-/** The refusal message; the error for tool `x` is `x is ${ERR_MUTATING_DISABLED}`. */
-export const ERR_MUTATING_DISABLED: string;
-export function mutatingDisabledError(subject: string): string;
 
 // ==================== LLM Client ====================
 
@@ -328,7 +325,6 @@ export function resolveClientIP(
 export function setEnabled(enabled: boolean): boolean;
 /** Whether the agent currently serves requests and samples. */
 export function isEnabled(): boolean;
-export function getEngine(config?: AgentConfigOptions): DebugEngine;
 
 // ==================== Inspector Registration APIs ====================
 
@@ -357,9 +353,6 @@ export function setConfigSources(sources: Record<string, { source: string; value
 // Feature Flags
 export function registerFeatureFlag(name: string, flag: { enabled: boolean; variant?: string; reason?: string }): void;
 
-// Database
-export function registerDatabase(name: string, db: any): void;
-
 // Cache
 export function registerCache(name: string, cache: any): void;
 
@@ -382,7 +375,6 @@ export function registerLock(name: string, lock: any): void;
 // Endpoint Testing
 export function getBaseUrl(): string;
 export function setBaseUrl(url: string): void;
-export function resolveEndpointTarget(path: string): { url?: string; error?: string };
 
 // Network Inspector
 /** Proxy configuration of the default outbound HTTP client. */
