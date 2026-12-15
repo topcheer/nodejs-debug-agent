@@ -83,6 +83,7 @@ jobs:
             const { createExpressRouter } = require('${{ steps.release.outputs.package_name }}');
 
             const app = express();
+            app.use(express.json());
 
             // One line to integrate. The router already carries the /agent prefix - do not mount it under a path.
             app.use(createExpressRouter());
